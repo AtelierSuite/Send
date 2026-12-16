@@ -413,6 +413,69 @@ fn pair_via_sas_and_mitm_codes_differ() {
 }
 
 #[test]
+fn transfer_empty_file_alone_and_with_data() {
+    for mixed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+        let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+        let mut files = vec![("empty.bin", "")];
+        if mixed {
+            files.push(("data.bin", "hello"));
+        }
+        let mut paths = Vec::new();
+        for (name, contents) in &files {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let pid = s.core.pair_with_qr(r.core.begin_pairing_qr().unwrap()).unwrap();
+        let tid = s.core.send(pid.clone(), paths).unwrap();
+        let timeout = Duration::from_secs(15);
+        let fids = wait_for(&r.rx, timeout, "offer", |e| match e {
+            CoreEvent::IncomingOffer { transfer_id, files, .. } if transfer_id == &tid => {
+                Some(files.iter().map(|f| f.fid).collect::<Vec<_>>())
+            }
+            _ => None,
+        });
+        assert_eq!(fids.len(), files.len());
+        r.core.respond_to_offer(tid.clone(), fids).unwrap();
+
+        let mut ready = Vec::new();
+        for _ in &files {
+            ready.push(wait_for(&r.rx, timeout, "FileReady", |e| match e {
+                CoreEvent::FileReady { transfer_id, staged_path, .. } if transfer_id == &tid => {
+                    Some(PathBuf::from(staged_path))
+                }
+                _ => None,
+            }));
+        }
+        let check_done = |node: &Node, bytes| {
+            let result = wait_for(&node.rx, timeout, "TransferDone", |e| match e {
+                CoreEvent::TransferDone {
+                    transfer_id, ok_files, failed_files, bytes_transferred, ..
+                } if transfer_id == &tid => Some((*ok_files, *failed_files, *bytes_transferred)),
+                _ => None,
+            });
+            assert_eq!(result, (files.len() as u32, 0, bytes));
+        };
+        let total = files.iter().map(|(_, contents)| contents.len() as u64).sum();
+        check_done(&r, total);
+        check_done(&s, total);
+        for (name, contents) in &files {
+            let path = r.staging().join(&tid).join("files").join(name);
+            assert!(ready.contains(&path));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), *contents);
+            std::fs::remove_file(path).unwrap();
+        }
+
+        // A lost DONE can cause a resume after the shell has routed the files.
+        s.core.resume_transfer(pid, tid.clone()).unwrap();
+        check_done(&s, 0);
+        assert_eq!(std::fs::read_dir(r.staging().join(&tid).join("files")).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn transfer_200mib_and_500_small_files() {
     let tmp = tempfile::tempdir().unwrap();
     let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);

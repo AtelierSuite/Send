@@ -104,6 +104,13 @@ struct SendFile {
     meta: FileMeta,
 }
 
+impl SendFile {
+    fn complete_at(&self, off: u64) -> bool {
+        // Offset zero cannot distinguish an unfinished empty file from a completed one.
+        off > 0 && off >= self.meta.size
+    }
+}
+
 struct SendTransfer {
     tid: [u8; 16],
     peer_id: String,
@@ -1986,6 +1993,12 @@ impl Inner {
             let st = files
                 .get_mut(&fid)
                 .ok_or_else(|| WoooshError::Protocol(format!("unknown fid {fid}")))?;
+            // A resumed empty file repeats only its header. Acknowledge it without
+            // recreating a file the shell may already have moved out of staging.
+            if st.done && st.ok == Some(true) && st.meta.size == 0 && header.off == 0 {
+                peer.send_msg(Msg::Done { tid: rt.tid, fid, ok: true, err: None });
+                return Ok(());
+            }
             if st.done || st.active {
                 return Err(WoooshError::Protocol(format!("fid {fid} already handled")));
             }
@@ -2389,8 +2402,7 @@ impl Inner {
         {
             let offsets = st.offsets.lock().unwrap();
             for fid in &accepted {
-                let size = st.files.get(fid).map(|f| f.meta.size).unwrap_or(0);
-                if offsets.get(fid).copied().unwrap_or(0) >= size {
+                if st.files.get(fid).is_some_and(|f| f.complete_at(offsets[fid])) {
                     fully_done.push(*fid);
                 }
             }
@@ -2419,7 +2431,7 @@ impl Inner {
         for fid in accepted {
             let Some(f) = st.files.get(fid) else { continue };
             let off = offsets.get(fid).copied().unwrap_or(0);
-            if off >= f.meta.size {
+            if f.complete_at(off) {
                 continue; // receiver already has it
             }
             if f.meta.size < SMALL_FILE_LIMIT {
