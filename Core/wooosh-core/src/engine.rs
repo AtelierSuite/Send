@@ -119,13 +119,57 @@ struct SendTransfer {
     accepted: Mutex<Option<Vec<u32>>>,
     offsets: Mutex<HashMap<u32, u64>>,
     done: Mutex<HashMap<u32, (bool, Option<String>)>>,
-    decision_notify: Notify,
-    resume_notify: Notify,
+    control_changed: Notify,
+    resume_replies: AtomicU64,
     cancelled: AtomicBool,
     bytes_this_attempt: AtomicU64,
     resumed_from: AtomicU64,
     started_at: Mutex<Instant>,
     done_emitted: AtomicBool,
+}
+
+impl SendTransfer {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.control_changed.notify_waiters();
+    }
+
+    /// None means cancellation already emitted the terminal event.
+    async fn wait_for_reply<T>(
+        &self,
+        peer: &Peer,
+        request: Msg,
+        timeout: Duration,
+        reply_name: &str,
+        reply: impl Fn() -> Option<T>,
+    ) -> Result<Option<T>, WoooshError> {
+        let mut request = Some(request);
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            // Register before sending or reading state. notify_waiters stores no permit.
+            let notified = self.control_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            if let Some(msg) = request.take() {
+                peer.send_msg(msg);
+            }
+            if let Some(value) = reply() {
+                return Ok(Some(value));
+            }
+            tokio::select! {
+                biased;
+                _ = notified => continue,
+                reason = peer.conn.closed() => return Err(WoooshError::Connect(reason.to_string())),
+                _ = &mut deadline => {
+                    return Err(WoooshError::Transfer(format!("timed out waiting for {reply_name}")));
+                }
+            }
+        }
+    }
 }
 
 struct RecvFileState {
@@ -818,7 +862,7 @@ impl Engine {
     pub fn cancel(&self, tid: [u8; 16], fid: Option<u32>) -> Result<(), WoooshError> {
         let inner = &self.inner;
         let peer_id = if let Some(st) = inner.sends.lock().unwrap().get(&tid) {
-            st.cancelled.store(true, Ordering::SeqCst);
+            st.cancel();
             st.peer_id.clone()
         } else if let Some(rt) = inner.recvs.lock().unwrap().get(&tid) {
             rt.cancelled.store(true, Ordering::SeqCst);
@@ -1406,7 +1450,7 @@ impl Inner {
                     // Honored even untrusted (accept-once, PROTOCOL.md §4.4).
                     Some(st) if st.peer_id == peer.device_id => {
                         *st.accepted.lock().unwrap() = Some(accept);
-                        st.decision_notify.notify_waiters();
+                        st.control_changed.notify_waiters();
                     }
                     _ => {
                         if !trusted {
@@ -1436,7 +1480,8 @@ impl Inner {
                         }
                         drop(offsets);
                         st.resumed_from.store(resumed, Ordering::SeqCst);
-                        st.resume_notify.notify_waiters();
+                        st.resume_replies.fetch_add(1, Ordering::SeqCst);
+                        st.control_changed.notify_waiters();
                     }
                     _ => {
                         if !trusted {
@@ -1484,7 +1529,7 @@ impl Inner {
                     .get(&tid)
                     .map(|st| {
                         if st.peer_id == peer.device_id {
-                            st.cancelled.store(true, Ordering::SeqCst);
+                            st.cancel();
                             true
                         } else {
                             false
@@ -2315,8 +2360,8 @@ impl Inner {
             accepted: Mutex::new(None),
             offsets: Mutex::new(HashMap::new()),
             done: Mutex::new(HashMap::new()),
-            decision_notify: Notify::new(),
-            resume_notify: Notify::new(),
+            control_changed: Notify::new(),
+            resume_replies: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             bytes_this_attempt: AtomicU64::new(0),
             resumed_from: AtomicU64::new(0),
@@ -2325,22 +2370,19 @@ impl Inner {
         });
         self.sends.lock().unwrap().insert(tid, st.clone());
 
-        peer.send_msg(Msg::Offer { tid, files: metas, total, note: None });
-
         // Sender must not open file streams before DECISION (PROTOCOL.md §5).
-        let waited = tokio::time::timeout(DECISION_TIMEOUT, async {
-            loop {
-                if st.accepted.lock().unwrap().is_some() {
-                    return;
-                }
-                st.decision_notify.notified().await;
-            }
-        })
-        .await;
-        if waited.is_err() {
-            return Err(WoooshError::Transfer("timed out waiting for DECISION".into()));
-        }
-        let accepted = st.accepted.lock().unwrap().clone().unwrap_or_default();
+        let Some(accepted) = st
+            .wait_for_reply(
+                &peer,
+                Msg::Offer { tid, files: metas, total, note: None },
+                DECISION_TIMEOUT,
+                "DECISION",
+                || st.accepted.lock().unwrap().clone(),
+            )
+            .await?
+        else {
+            return Ok(());
+        };
         if accepted.is_empty() {
             self.emit(CoreEvent::TransferError {
                 transfer_id: tid_hex(&tid),
@@ -2386,11 +2428,19 @@ impl Inner {
         st: Arc<SendTransfer>,
         peer: Arc<Peer>,
     ) -> Result<(), WoooshError> {
-        peer.send_msg(Msg::ResumeQ { tid: st.tid });
-        let waited = tokio::time::timeout(Duration::from_secs(30), st.resume_notify.notified()).await;
-        if waited.is_err() {
-            return Err(WoooshError::Transfer("timed out waiting for RESUME_A".into()));
-        }
+        let previous = st.resume_replies.load(Ordering::SeqCst);
+        let Some(()) = st
+            .wait_for_reply(
+                &peer,
+                Msg::ResumeQ { tid: st.tid },
+                Duration::from_secs(30),
+                "RESUME_A",
+                || (st.resume_replies.load(Ordering::SeqCst) != previous).then_some(()),
+            )
+            .await?
+        else {
+            return Ok(());
+        };
         let accepted: Vec<u32> = st.offsets.lock().unwrap().keys().copied().collect();
         if accepted.is_empty() {
             return Err(WoooshError::Transfer("peer has nothing to resume".into()));

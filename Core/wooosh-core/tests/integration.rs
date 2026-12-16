@@ -412,6 +412,74 @@ fn pair_via_sas_and_mitm_codes_differ() {
     assert!(ok);
 }
 
+fn pending_offer(base: &Path) -> (Node, Node, String, String) {
+    let receiver = Node::start(base, "receiver", Visibility::Everyone);
+    let sender = Node::start(base, "sender", Visibility::Everyone);
+    let path = base.join("pending.txt");
+    std::fs::write(&path, "pending").unwrap();
+    let pid = sender.core.connect_peer(receiver.addr(), None).unwrap();
+    let tid = sender.core.send(pid.clone(), vec![path.to_string_lossy().into_owned()]).unwrap();
+    wait_for(&receiver.rx, Duration::from_secs(10), "offer", |e| match e {
+        CoreEvent::IncomingOffer { transfer_id, .. } if transfer_id == &tid => Some(()),
+        _ => None,
+    });
+    (sender, receiver, pid, tid)
+}
+
+fn sender_error(sender: &Node, tid: &str) -> (String, bool) {
+    wait_for(&sender.rx, Duration::from_secs(5), "sender error", |e| match e {
+        CoreEvent::TransferError { transfer_id, error, resumable } if transfer_id == tid => {
+            Some((error.clone(), *resumable))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn disconnect_while_awaiting_decision_fails_promptly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sender, _receiver, pid, tid) = pending_offer(tmp.path());
+    // Trigger an explicit peer close while its QUIC runtime is still alive.
+    sender.core.debug_send_control(&pid, Msg::ResumeQ { tid: [9; 16] }).unwrap();
+    assert!(sender_error(&sender, &tid).1);
+}
+
+#[test]
+fn disconnect_while_awaiting_resume_answer_fails_promptly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sender, receiver, pid, tid) = pending_offer(tmp.path());
+    receiver.core.respond_to_offer(tid.clone(), vec![]).unwrap();
+    assert_eq!(sender_error(&sender, &tid).0, "declined by receiver");
+    // An unpaired receiver closes the connection on RESUME_Q without replying.
+    sender.core.resume_transfer(pid, tid.clone()).unwrap();
+    assert!(sender_error(&sender, &tid).1);
+}
+
+#[test]
+fn cancellation_while_awaiting_decision_ignores_late_reply() {
+    for local in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (sender, receiver, _, tid) = pending_offer(tmp.path());
+        let initiator = if local { &sender } else { &receiver };
+        initiator.core.cancel(tid.clone(), None).unwrap();
+        let expected = if local { "cancelled" } else { "cancelled by peer" };
+        assert_eq!(sender_error(&sender, &tid), (expected.into(), false));
+
+        // A late decline would produce a second error if the sender kept waiting.
+        receiver.core.respond_to_offer(tid.clone(), vec![]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while let Ok(event) = sender.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            match event {
+                CoreEvent::TransferError { transfer_id, .. }
+                | CoreEvent::TransferStarted { transfer_id, .. } if transfer_id == tid => {
+                    panic!("sender processed a late decision after cancellation");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[test]
 fn transfer_empty_file_alone_and_with_data() {
     for mixed in [false, true] {
