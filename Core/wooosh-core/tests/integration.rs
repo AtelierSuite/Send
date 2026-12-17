@@ -465,6 +465,45 @@ fn replacing_a_connection_ignores_the_old_disconnect() {
 }
 
 #[test]
+fn fourth_unpaired_offer_is_declined_but_paired_offers_still_arrive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let receiver = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let sender = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let pid = sender.core.connect_peer(receiver.addr(), None).unwrap();
+    let path = tmp.path().join("offer.txt");
+    std::fs::write(&path, "offer").unwrap();
+    let send = |node: &Node| {
+        node.core.send(pid.clone(), vec![path.to_string_lossy().into_owned()]).unwrap()
+    };
+    let prompt = |node: &Node, trusted| {
+        let tid = send(node);
+        let offer = wait_for(&receiver.rx, Duration::from_secs(5), "offer", |e| match e {
+            CoreEvent::IncomingOffer { transfer_id, trusted, .. } => Some((transfer_id.clone(), *trusted)),
+            _ => None,
+        });
+        assert_eq!(offer, (tid.clone(), trusted));
+        receiver.core.respond_to_offer(tid.clone(), vec![]).unwrap();
+        assert_eq!(sender_error(node, &tid), ("declined by receiver".into(), false));
+    };
+    for _ in 0..3 {
+        prompt(&sender, false);
+    }
+    let fourth = send(&sender);
+    assert_eq!(sender_error(&sender, &fourth), ("declined by receiver".into(), false));
+    assert!(matches!(
+        receiver.core.respond_to_offer(fourth, vec![]),
+        Err(WoooshError::UnknownTransfer(_))
+    ));
+
+    // The next prompt also acts as a barrier for any unexpected fourth event.
+    let paired = Node::start(tmp.path(), "paired", Visibility::Everyone);
+    assert_eq!(paired.core.pair_with_qr(receiver.core.begin_pairing_qr().unwrap()).unwrap(), pid);
+    for _ in 0..4 {
+        prompt(&paired, true);
+    }
+}
+
+#[test]
 fn declined_transfer_is_evicted() {
     let tmp = tempfile::tempdir().unwrap();
     let (sender, receiver, pid, tid) = pending_offer(tmp.path());
@@ -578,6 +617,15 @@ fn offer_recomputes_total_and_rejects_duplicate_ids() {
         }
         _ => None,
     });
+    offer(4, vec![file(1, 1), file(2, u64::MAX)]);
+    let (oversized, _) = next_offer();
+    assert!(matches!(
+        r.core.respond_to_offer(oversized.clone(), vec![1, 2]),
+        Err(WoooshError::Io(message)) if message.contains("insufficient staging space")
+    ));
+    assert!(!r.staging().join(&oversized).exists());
+    r.core.respond_to_offer(oversized, vec![1]).unwrap();
+
     offer(1, vec![file(1, 100), file(2, 200)]);
     let tid = hex::encode([1; 16]);
     assert_eq!(next_offer(), (tid.clone(), 300));

@@ -181,7 +181,7 @@ One **unidirectional QUIC stream** per file *slot*, pool of ≤ 4 slots. Stream 
 - Slot streams in a transfer serialize destination name selection and rename so matching filenames receive distinct paths (DESIGN.md §6).
 - **Ledger concurrency (normative).** Up to 4 slot streams run concurrently, so the ledger has multiple would-be writers. It MUST be held as a single in-memory authority mutated under one lock and rewritten from that memory — never re-read from disk per update, which loses concurrent updates. Each write is atomic (write temp + rename) and the temp file MUST have a **per-write unique name**; a fixed temp path lets one task truncate a file another is mid-write on, and lets two tasks race the same rename. Both corruptions were observed in practice.
 - **The ledger is a resume optimization, never the source of truth.** Authoritative completion is the `.part` byte count plus the BLAKE3 verification. A ledger read/write failure MUST therefore be logged and swallowed, never propagated into the transfer path: aborting a slot stream on a ledger error strands every file still queued behind it on that slot, and the transfer can never complete. Worst case, a lost ledger update costs re-hashing a `.part` prefix on the next resume.
-- Verified file → shell `FileReady` → routed (DESIGN.md §6) → staging entry removed. Staging older than 7 days is garbage-collected.
+- Verified file → shell `FileReady` → routed (DESIGN.md §6) → staging entry removed. At startup, the receiver garbage-collects transfer directories only if the directory and all immediate entries were last modified more than 7 days ago.
 - Backpressure is pure QUIC flow control; the app layer never ACKs bytes.
 
 ### Transport tuning (initial values, benchmark before changing)
@@ -198,8 +198,8 @@ One **unidirectional QUIC stream** per file *slot*, pool of ≤ 4 slots. Stream 
 | Device tracking across networks | Rotating `rid`; identity key never broadcast |
 | Spoofed discovery (evil twin rows) | TXT is untrusted hints; a spoofer can't complete a handshake as a pinned peer. Unpaired spoofing (in Everyone mode) is fingerprint-verifiable + consent-gated |
 | Malicious sender: path traversal | Filename/relpath sanitization (§5); staging jail; routing only after verify |
-| Malicious sender: disk-fill / zip-bomb-alike | Consent sheet shows total size before any bytes; preallocation fails fast; per-transfer staging quota = min(free space − 1 GiB, offered total) |
-| Offer spam (party mode abuse) | Rate limit unpaired OFFERs per rid+source (3/min), auto-mute option; PairedOnly mode rejects at handshake |
+| Malicious sender: disk-fill / zip-bomb-alike | Consent sheet shows total size before any bytes; preallocation fails fast; per-transfer staging quota = min(free space − 1 GiB, offered total). Check the accepted files against this quota before preallocation or acceptance. |
+| Offer spam (party mode abuse) | Allow up to 3 unpaired OFFERs per rolling 60 seconds per public key and independently per source IP when available. Decline excess offers without prompting. Paired and ticket-authorized offers are exempt. Auto-mute option; PairedOnly mode rejects at handshake |
 | Pairing token brute force | 32-byte token, single use, 120 s TTL, constant-time compare, connection closed on first failure |
 | Malicious or compromised rendezvous (§9) | It never sees identity keys or ticket tokens, candidates are MAC'd with a key it lacks, and relayed bytes are QUIC ciphertext; it can drop traffic but not read, inject, redeem, or impersonate (§9.10) |
 | Rendezvous quota abuse | Admission by device attestation with per-device daily quotas; unverified clients are rate-limited per network and never relayed (§9.2) |

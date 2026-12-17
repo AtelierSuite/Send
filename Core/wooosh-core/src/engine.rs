@@ -17,10 +17,10 @@ use crate::transport;
 use crate::trust::TrustStore;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Notify};
 
@@ -324,7 +324,84 @@ pub struct Engine {
     inner: Arc<Inner>,
 }
 
+const STAGING_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const STAGING_RESERVE: u64 = 1 << 30;
+
+fn collect_stale_staging(staging: &Path, cutoff: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(staging) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ty| ty.is_dir())
+            || parse_tid(&entry.file_name().to_string_lossy()).is_err()
+        {
+            continue;
+        }
+        let path = entry.path();
+        // An unreadable timestamp is insufficient evidence to discard a resume.
+        let stale = |entry: std::io::Result<std::fs::DirEntry>| {
+            entry.and_then(|e| e.metadata()?.modified()).is_ok_and(|mtime| mtime < cutoff)
+        };
+        if stale(Ok(entry)) && std::fs::read_dir(&path).is_ok_and(|mut files| files.all(stale)) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn staging_available(path: &Path) -> std::io::Result<u64> {
+    let stats = rustix::fs::statvfs(path)?;
+    Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
+}
+
+#[cfg(windows)]
+fn staging_available(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: path is NUL-terminated and the caller-available output is writable.
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+fn check_staging_quota(available: u64, needed: u64) -> Result<(), WoooshError> {
+    if available < STAGING_RESERVE || needed > available - STAGING_RESERVE {
+        return Err(WoooshError::Io(format!(
+            "insufficient staging space: {needed} bytes requested, {available} available, 1 GiB reserved"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct OfferLimiter {
+    recent: VecDeque<(Instant, [u8; 32], Option<IpAddr>)>,
+}
+
+impl OfferLimiter {
+    fn admit(&mut self, now: Instant, key: [u8; 32], ip: Option<IpAddr>) -> bool {
+        const WINDOW: Duration = Duration::from_secs(60);
+        const MAX_TRACKED: usize = 4096;
+        while self.recent.front().is_some_and(|(at, ..)| now.duration_since(*at) >= WINDOW) {
+            self.recent.pop_front();
+        }
+        // Never evict live entries to make room for rotating identities.
+        if self.recent.len() >= MAX_TRACKED
+            || self.recent.iter().filter(|(_, k, _)| *k == key).count() >= 3
+            || (ip.is_some() && self.recent.iter().filter(|(_, _, addr)| *addr == ip).count() >= 3)
+        {
+            return false;
+        }
+        self.recent.push_back((now, key, ip));
+        true
+    }
+}
+
 struct Inner {
+    offer_limiter: Mutex<OfferLimiter>,
     identity: Identity,
     endpoint: quinn::Endpoint,
     rendezvous_url: Mutex<Option<String>>,
@@ -545,6 +622,7 @@ impl Engine {
             }),
             trust,
             staging: cfg.staging_dir,
+            offer_limiter: Mutex::default(),
             events,
             peers: Mutex::new(HashMap::new()),
             rendezvous_url: Mutex::new(cfg.rendezvous_url),
@@ -564,6 +642,10 @@ impl Engine {
             completed_sends: Mutex::new(VecDeque::new()),
             completed_recvs: Mutex::new(VecDeque::new()),
             recvs: Mutex::new(HashMap::new()),
+        });
+        let staging = inner.staging.clone();
+        tokio::task::spawn_blocking(move || {
+            collect_stale_staging(&staging, SystemTime::now() - STAGING_RETENTION);
         });
         let accept_inner = inner.clone();
         tokio::spawn(async move { accept_inner.accept_loop().await });
@@ -1567,7 +1649,7 @@ impl Inner {
                 });
             }
 
-            Msg::Offer { tid, files, note, .. } => {
+            Msg::Offer { tid, files, .. } => {
                 let vis = self.cfg.lock().unwrap().visibility.clone();
                 // §9.4: `trusted` is false even for a legitimate transfer.
                 let invited = peer.ticket_authorized.load(Ordering::SeqCst);
@@ -1575,7 +1657,7 @@ impl Inner {
                     peer.conn.close(close_codes::PAIRING_REQUIRED, b"PAIRING_REQUIRED");
                     return Ok(());
                 }
-                self.handle_offer(peer, tid, files, note)?;
+                self.handle_offer(peer, tid, files, !trusted && !invited)?;
             }
             Msg::Decision { tid, accept } => {
                 let st = self.sends.lock().unwrap().get(&tid).cloned();
@@ -1809,8 +1891,15 @@ impl Inner {
         peer: &Arc<Peer>,
         tid: [u8; 16],
         files: Vec<FileMeta>,
-        _note: Option<String>,
+        unpaired: bool,
     ) -> Result<(), WoooshError> {
+        if unpaired {
+            let ip = peer.conn.remote_address().map(|addr| addr.ip().to_canonical());
+            if !self.offer_limiter.lock().unwrap().admit(Instant::now(), peer.pubkey, ip) {
+                peer.send_msg(Msg::Decision { tid, accept: Vec::new() });
+                return Ok(());
+            }
+        }
         // The cap is enforced on both ends (PROTOCOL.md §9.6): the relay spent
         // is usually the *receiver's*. Declined outright, never partially.
         if !peer.conn.is_direct() && files.iter().any(|f| f.size > RELAY_MAX_FILE_BYTES) {
@@ -1924,11 +2013,17 @@ impl Inner {
             .cloned()
             .ok_or_else(|| WoooshError::UnknownTransfer(tid_hex(&tid)))?;
         let peer = self.get_peer(&rt.peer_id)?;
-        let valid: Vec<u32> = {
+        let (valid, needed) = {
             let files = rt.files.lock().unwrap();
-            accept.iter().copied().filter(|f| files.contains_key(f)).collect()
+            let mut seen = HashSet::new();
+            let valid: Vec<_> = accept.into_iter()
+                .filter(|fid| files.contains_key(fid) && seen.insert(*fid))
+                .collect();
+            let needed = valid.iter().fold(0u64, |sum, fid| sum.saturating_add(files[fid].meta.size));
+            (valid, needed)
         };
         if !valid.is_empty() {
+            check_staging_quota(staging_available(&self.staging)?, needed)?;
             std::fs::create_dir_all(&rt.dir)?;
             let mut ledger = Ledger {
                 tid_hex: tid_hex(&tid),
@@ -3053,6 +3148,54 @@ async fn write_loop(mut send: SendStream, mut rx: mpsc::UnboundedReceiver<Msg>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_cleanup_preserves_recent_directories_and_recent_parts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stale = tmp.path().join(tid_hex(&[1; 16]));
+        let active = tmp.path().join(tid_hex(&[2; 16]));
+        let unrelated = tmp.path().join("other");
+        for dir in [&stale, &active, &unrelated] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(stale.join("ledger.json"), "{}").unwrap();
+        let part = std::fs::File::create(active.join("1.part")).unwrap();
+        let now = SystemTime::now();
+        collect_stale_staging(tmp.path(), now - STAGING_RETENTION);
+        assert!(stale.exists());
+        part.set_modified(now + STAGING_RETENTION).unwrap();
+        drop(part);
+        collect_stale_staging(tmp.path(), now + Duration::from_secs(60));
+        assert!(!stale.exists());
+        assert!(active.join("1.part").exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn staging_quota_leaves_one_gib_free() {
+        assert!(check_staging_quota(STAGING_RESERVE - 1, 0).is_err());
+        assert!(check_staging_quota(STAGING_RESERVE, 0).is_ok());
+        assert!(check_staging_quota(STAGING_RESERVE + 10, 10).is_ok());
+        assert!(check_staging_quota(STAGING_RESERVE + 10, 11).is_err());
+        assert!(check_staging_quota(u64::MAX, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn offer_limit_tracks_keys_and_addresses_independently() {
+        let mut limiter = OfferLimiter::default();
+        let start = Instant::now();
+        let addr = Some(ip("192.0.2.1"));
+        for second in 0..3 {
+            assert!(limiter.admit(start + Duration::from_secs(second), [1; 32], addr));
+        }
+        let before = start + Duration::from_secs(59);
+        assert!(!limiter.admit(before, [2; 32], addr));
+        assert!(!limiter.admit(before, [1; 32], None));
+        assert!(limiter.admit(before, [2; 32], None));
+        let boundary = start + Duration::from_secs(60);
+        assert!(limiter.admit(boundary, [1; 32], addr));
+        assert!(!limiter.admit(boundary, [1; 32], addr));
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
