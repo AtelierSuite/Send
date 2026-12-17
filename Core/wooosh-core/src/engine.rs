@@ -729,12 +729,14 @@ impl Engine {
             .await
             .map_err(fail)?;
         let opts = self.inner.session_options(REDEEM_PEER_WAIT);
-        let session = match rendezvous::establish(
+        let mut presented = None;
+        let session = match rendezvous::session::establish_with_seen_key(
             room,
             &self.inner.identity,
             inet::room_key(&t.token),
             QuicRole::Client { expected_key: Some(key) },
             opts,
+            &mut presented,
         )
         .await
         {
@@ -743,7 +745,7 @@ impl Engine {
                 self.inner.emit(CoreEvent::KeyChanged {
                     peer_id: identity::device_id_string_for(&key),
                     expected_pubkey: key.to_vec(),
-                    presented_pubkey: None,
+                    presented_pubkey: presented.map(|k| k.to_vec()),
                 });
                 return Err(fail(WoooshError::KeyChanged));
             }

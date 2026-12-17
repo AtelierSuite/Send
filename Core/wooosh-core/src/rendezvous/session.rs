@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use tokio::time::Instant;
 
 const GATHER_BUDGET: Duration = Duration::from_secs(2);
@@ -135,11 +136,22 @@ async fn next_event(room: &mut RoomConn, deadline: Instant) -> Result<RoomEvent,
 /// Runs §9.5–§9.7 to completion and returns the established connection.
 /// `room_key` authenticates candidates and probes; the rendezvous never sees it.
 pub async fn establish(
+    room: RoomConn,
+    identity: &Identity,
+    room_key: [u8; 32],
+    role: QuicRole,
+    opts: Options,
+) -> Result<NetSession, WoooshError> {
+    establish_with_seen_key(room, identity, room_key, role, opts, &mut None).await
+}
+
+pub(crate) async fn establish_with_seen_key(
     mut room: RoomConn,
     identity: &Identity,
     room_key: [u8; 32],
     role: QuicRole,
     opts: Options,
+    presented: &mut Option<[u8; 32]>,
 ) -> Result<NetSession, WoooshError> {
     let sock = PathSocket::bind().map_err(|e| WoooshError::Io(format!("bind session socket: {e}")))?;
     if !opts.force_relay {
@@ -233,12 +245,13 @@ pub async fn establish(
 
     let handshake = async {
         if dial {
-            let (cfg, _seen) = transport::client_config(identity, expected_key)?;
+            let (cfg, seen_key) = transport::client_config(identity, expected_key)?;
             let connecting = endpoint
                 .connect_with(cfg, sock.synthetic(), "wooosh")
                 .map_err(|e| WoooshError::Connect(format!("connect: {e}")))?;
             connecting.await.map_err(|e| {
                 if e.to_string().contains("WOOOSH_KEY_MISMATCH") {
+                    *presented = *seen_key.lock().unwrap_or_else(|e| e.into_inner());
                     WoooshError::KeyChanged
                 } else {
                     WoooshError::Connect(format!("handshake: {e}"))
@@ -257,20 +270,27 @@ pub async fn establish(
         r = tokio::time::timeout(QUIC_HANDSHAKE_TIMEOUT, handshake) => {
             r.map_err(|_| WoooshError::Connect("internet handshake timed out".into()))??
         }
-        e = async {
-            loop {
-                match room.events.recv().await {
-                    Some(RoomEvent::Error { code, detail }) => return room_error(&code, detail),
-                    Some(RoomEvent::Closed { reason }) => {
-                        return WoooshError::Connect(format!("rendezvous closed during handshake: {reason}"))
-                    }
-                    Some(_) => continue,
-                    None => return WoooshError::Connect("rendezvous closed during handshake".into()),
-                }
-            }
-        } => return Err(e),
+        Some(e) = handshake_room_failure(&mut room.events, &sock) => return Err(e),
     };
     Ok(NetSession { conn, socket: sock, _endpoint: endpoint, _room: room })
+}
+
+async fn handshake_room_failure(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<RoomEvent>,
+    sock: &PathSocket,
+) -> Option<WoooshError> {
+    loop {
+        match events.recv().await {
+            Some(RoomEvent::Error { code, detail }) => return Some(room_error(&code, detail)),
+            // Punching can succeed while the handshake is already in progress.
+            Some(RoomEvent::Closed { .. }) | None if sock.is_direct() => return None,
+            Some(RoomEvent::Closed { reason }) => {
+                return Some(WoooshError::Connect(format!("rendezvous closed during handshake: {reason}")));
+            }
+            None => return Some(WoooshError::Connect("rendezvous closed during handshake".into())),
+            Some(_) => continue,
+        }
+    }
 }
 
 fn verify_candidates(key: &[u8; 32], v: &Value) -> Option<(String, Vec<SocketAddr>)> {
@@ -280,7 +300,7 @@ fn verify_candidates(key: &[u8; 32], v: &Value) -> Option<(String, Vec<SocketAdd
         .iter()
         .filter_map(|c| Some((c["kind"].as_str()?.to_string(), c["a"].as_str()?.to_string())))
         .collect();
-    if wire.len() != list.len() || v["mac"].as_str()? != cand_mac(key, &ufrag, &wire) {
+    if wire.len() != list.len() || !bool::from(v["mac"].as_str()?.as_bytes().ct_eq(cand_mac(key, &ufrag, &wire).as_bytes())) {
         return None;
     }
     let addrs = wire.iter().filter_map(|(_, a)| a.parse().ok()).map(canonical).collect();
@@ -290,6 +310,32 @@ fn verify_candidates(key: &[u8; 32], v: &Value) -> Option<(String, Vec<SocketAdd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn handshake_ignores_room_close_only_after_direct_validation() {
+        let sock = PathSocket::bind().unwrap();
+        let peer = PathSocket::bind().unwrap();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let closed = RoomEvent::Closed { reason: "peer_left".into() };
+        tx.send(closed.clone()).unwrap();
+        assert!(matches!(handshake_room_failure(&mut events, &sock).await, Some(WoooshError::Connect(_))));
+
+        sock.set_probe_key([7; 32]);
+        peer.set_probe_key([7; 32]);
+        let mut validated = sock.validated();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                sock.probe(([127, 0, 0, 1], peer.port()).into()).await;
+                if tokio::time::timeout(PROBE_INTERVAL, validated.changed()).await.is_ok() {
+                    break;
+                }
+            }
+        }).await.unwrap();
+        tx.send(closed).unwrap();
+        assert!(handshake_room_failure(&mut events, &sock).await.is_none());
+        drop(tx);
+        assert!(handshake_room_failure(&mut events, &sock).await.is_none());
+    }
 
     #[test]
     fn candidate_mac_rejects_injection() {

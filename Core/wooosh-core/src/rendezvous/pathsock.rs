@@ -19,6 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use subtle::ConstantTimeEq;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -28,6 +29,7 @@ const INBOUND_QUEUE: usize = 4096;
 
 pub struct PathSocket {
     udp: Arc<UdpSocket>,
+    receiver: std::sync::OnceLock<tokio::task::AbortHandle>,
     local: SocketAddr,
     dual_stack: bool,
     synthetic: SocketAddr,
@@ -39,6 +41,14 @@ pub struct PathSocket {
     probe_key: Mutex<Option<[u8; 32]>>,
     probes_sent: Mutex<HashMap<TxId, SocketAddr>>,
     validated: watch::Sender<Option<SocketAddr>>,
+}
+
+impl Drop for PathSocket {
+    fn drop(&mut self) {
+        if let Some(receiver) = self.receiver.get() {
+            receiver.abort();
+        }
+    }
 }
 
 impl fmt::Debug for PathSocket {
@@ -81,6 +91,7 @@ impl PathSocket {
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
         let sock = Arc::new(PathSocket {
             udp,
+            receiver: Default::default(),
             local,
             dual_stack,
             synthetic,
@@ -95,7 +106,7 @@ impl PathSocket {
         });
         let weak = Arc::downgrade(&sock);
         let udp = sock.udp.clone();
-        tokio::spawn(async move {
+        let receiver = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             loop {
                 let (n, from) = match udp.recv_from(&mut buf).await {
@@ -112,6 +123,7 @@ impl PathSocket {
                 sock.on_udp(&buf[..n], canonical(from));
             }
         });
+        sock.receiver.set(receiver.abort_handle()).unwrap();
         Ok(sock)
     }
 
@@ -219,7 +231,7 @@ impl PathSocket {
                 if self.probes_sent.lock().unwrap().remove(&msg.txid).is_none() {
                     return;
                 }
-                if auth != probe_mac(&key, b"wooosh probe resp", &msg.txid) {
+                if !bool::from(auth.ct_eq(&probe_mac(&key, b"wooosh probe resp", &msg.txid))) {
                     return;
                 }
                 // First validated path wins; it carries every datagram from now on.
@@ -231,7 +243,7 @@ impl PathSocket {
             }
             stun::BINDING_REQUEST => {
                 let (Some(key), Some(auth)) = (key, msg.attr(stun::ATTR_WOOOSH_AUTH)) else { return };
-                if auth != probe_mac(&key, b"wooosh probe req", &msg.txid) {
+                if !bool::from(auth.ct_eq(&probe_mac(&key, b"wooosh probe req", &msg.txid))) {
                     return;
                 }
                 let reply = stun::binding_success(&msg.txid, from, &probe_mac(&key, b"wooosh probe resp", &msg.txid));
@@ -307,5 +319,23 @@ impl AsyncUdpSocket for PathSocket {
     /// succeed; staying at QUIC's 1200-byte floor is the safe choice.
     fn may_fragment(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_idle_path_releases_udp_socket() {
+        let sock = PathSocket::bind().unwrap();
+        let udp = Arc::downgrade(&sock.udp);
+        tokio::task::yield_now().await;
+        drop(sock);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while udp.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("idle receiver retained the UDP socket");
     }
 }

@@ -1015,6 +1015,25 @@ fn key_changed_on_pin_mismatch() {
     assert!(ok_pid.is_ok());
 }
 
+#[test]
+fn internet_ticket_key_changed_reports_presented_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let publisher = Node::start_offline_internet(tmp.path(), "publisher", Visibility::Everyone);
+    let client = Node::start_offline_internet(tmp.path(), "client", Visibility::Everyone);
+    let code = publisher.core.begin_internet_ticket().unwrap();
+    let mut ticket = wooosh_core::inet::NetTicket::parse(&code).unwrap();
+    ticket.node_id = [42; 32];
+
+    let err = client.core.redeem_ticket(ticket.encode()).unwrap_err();
+    assert!(matches!(err, WoooshError::KeyChanged), "got {err:?}");
+    let (expected, presented) = wait_for(&client.rx, Duration::from_secs(5), "KeyChanged", |e| match e {
+        CoreEvent::KeyChanged { expected_pubkey, presented_pubkey, .. } => Some((expected_pubkey.clone(), presented_pubkey.clone())),
+        _ => None,
+    });
+    assert_eq!(expected, ticket.node_id);
+    assert_eq!(presented, Some(publisher.core.public_key().unwrap()));
+}
+
 /// PROTOCOL.md §9, redeemer-sends direction; the shells ship the opposite one,
 /// covered below. Both sessions are on this machine, so punching finds a
 /// direct path through a host or loopback candidate.
