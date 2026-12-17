@@ -52,7 +52,7 @@ impl Ledger {
         let p = Self::path_for(staging_tid_dir);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = staging_tid_dir.join(format!("ledger.{}.{seq}.tmp", std::process::id()));
-        let data = serde_json::to_vec_pretty(self)
+        let data = serde_json::to_vec(self)
             .map_err(|e| WoooshError::Io(format!("ledger encode: {e}")))?;
         let write = (|| -> Result<(), WoooshError> {
             use std::io::Write;

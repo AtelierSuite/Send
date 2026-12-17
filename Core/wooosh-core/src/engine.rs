@@ -44,6 +44,15 @@ const MAX_SLOTS: usize = 4;
 const CHUNK: usize = 1024 * 1024;
 const FSYNC_INTERVAL: u64 = 16 * 1024 * 1024;
 const PROGRESS_INTERVAL: u64 = 8 * 1024 * 1024;
+const PROGRESS_DELAY: Duration = Duration::from_millis(200);
+const LEDGER_INTERVAL: Duration = Duration::from_millis(500);
+
+fn grow_buffer(buf: &mut Vec<u8>, remaining: u64) {
+    let needed = remaining.min(CHUNK as u64) as usize;
+    if buf.len() < needed {
+        buf.resize(needed, 0);
+    }
+}
 
 pub struct EngineConfig {
     pub bind_addr: SocketAddr,
@@ -248,7 +257,8 @@ struct RecvTransfer {
     peer_pubkey: [u8; 32],
     dir: PathBuf,
     /// Authority for `staging/<tid>/ledger.json`; 4 slot streams write it.
-    ledger: Mutex<Option<Ledger>>,
+    ledger: Mutex<LedgerState>,
+    ledger_writer: Mutex<()>,
     files: Mutex<BTreeMap<u32, RecvFileState>>,
     invalid: Mutex<Vec<(u32, String)>>,
     accepted: Mutex<Option<HashSet<u32>>>,
@@ -257,6 +267,50 @@ struct RecvTransfer {
     bytes_this_attempt: AtomicU64,
     started_at: Mutex<Instant>,
     total: u64,
+}
+
+struct LedgerState {
+    current: Option<Ledger>,
+    dirty: bool,
+    last_flush: Instant,
+}
+
+impl LedgerState {
+    fn new(current: Option<Ledger>) -> Self {
+        Self { current, dirty: false, last_flush: Instant::now() }
+    }
+}
+
+impl RecvTransfer {
+    fn update_ledger(&self, change: impl FnOnce(&mut Ledger)) -> bool {
+        let mut state = self.ledger.lock().unwrap();
+        let Some(ledger) = &mut state.current else { return false };
+        change(ledger);
+        state.dirty = true;
+        state.last_flush.elapsed() >= LEDGER_INTERVAL
+    }
+
+    fn flush_ledger(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let rt = self.clone();
+        tokio::task::spawn_blocking(move || rt.save_ledger())
+    }
+
+    fn save_ledger(&self) {
+        // Serialize before taking the snapshot, even if the caller is cancelled.
+        // Slot streams can still update the authority during encoding and fsync.
+        let _writer = self.ledger_writer.lock().unwrap();
+        let snapshot = {
+            let mut state = self.ledger.lock().unwrap();
+            if !state.dirty { return; }
+            state.dirty = false;
+            state.last_flush = Instant::now();
+            state.current.clone().unwrap()
+        };
+        if let Err(e) = snapshot.save(&self.dir) {
+            self.ledger.lock().unwrap().dirty = true;
+            log::error!("ledger persist failed for transfer {}: {e}", tid_hex(&self.tid));
+        }
+    }
 }
 
 struct SasState {
@@ -531,6 +585,11 @@ impl Engine {
     pub fn shutdown(&self) {
         self.inner.endpoint.close(close_codes::BYE.into(), b"bye");
         self.end_internet_ticket();
+        // The host stops the runtime immediately after shutdown returns.
+        let recvs: Vec<_> = self.inner.recvs.lock().unwrap().values().cloned().collect();
+        for rt in recvs {
+            rt.save_ledger();
+        }
         for peer in self.inner.peers.lock().unwrap().values() {
             if peer.conn.is_internet() {
                 peer.conn.close(close_codes::BYE, b"bye");
@@ -932,6 +991,7 @@ impl Engine {
             st.peer_id.clone()
         } else if let Some(rt) = inner.recvs.lock().unwrap().remove(&tid) {
             rt.cancelled.store(true, Ordering::SeqCst);
+            rt.flush_ledger();
             rt.peer_id.clone()
         } else {
             return Err(WoooshError::UnknownTransfer(tid_hex(&tid)));
@@ -1365,6 +1425,12 @@ impl Inner {
                     peers.remove(&peer.device_id);
                     inner.emit(CoreEvent::PeerDisconnected { peer_id: peer.device_id.clone() });
                 }
+                drop(peers);
+                // A disconnect between pipelined frames has no active file to flush.
+                let recvs = inner.recvs.lock().unwrap();
+                for rt in recvs.values().filter(|rt| rt.peer_id == peer.device_id) {
+                    rt.flush_ledger();
+                }
                 log::debug!("peer {} disconnected: {reason}", peer.device_id);
             });
         }
@@ -1596,6 +1662,7 @@ impl Inner {
                 }
                 if let Some(rt) = &recv {
                     rt.cancelled.store(true, Ordering::SeqCst);
+                    let _ = rt.flush_ledger().await;
                 }
                 if send.is_some() || recv.is_some() {
                     self.emit(CoreEvent::TransferError {
@@ -1687,7 +1754,7 @@ impl Inner {
         });
     }
 
-    fn cancel_file(&self, tid: [u8; 16], fid: u32, remote: Option<&Peer>) -> Option<()> {
+    fn cancel_file(self: &Arc<Self>, tid: [u8; 16], fid: u32, remote: Option<&Peer>) -> Option<()> {
         let matches_peer = |id: &str| remote.is_none_or(|peer| peer.device_id == id);
         let send = self.sends.lock().unwrap().get(&tid).cloned();
         if let Some(st) = send.filter(|st| matches_peer(&st.peer_id)) {
@@ -1721,6 +1788,9 @@ impl Inner {
             file.done = true;
             file.ok = Some(false);
             file.verified_off = 0;
+            rt.update_ledger(|ledger| {
+                ledger.files.remove(&fid);
+            });
         }
         if let Ok(peer) = self.get_peer(&rt.peer_id) {
             if remote.is_none() {
@@ -1729,12 +1799,7 @@ impl Inner {
             peer.send_msg(Msg::Done { tid, fid, ok: false, err: Some("cancelled".into()) });
         }
         let _ = std::fs::remove_file(rt.dir.join(format!("{fid}.part")));
-        if let Some(ledger) = rt.ledger.lock().unwrap().as_mut() {
-            ledger.files.remove(&fid);
-            if let Err(e) = ledger.save(&rt.dir) {
-                log::error!("could not persist cancellation: {e}");
-            }
-        }
+        rt.flush_ledger();
         self.maybe_recv_complete(&rt);
         Some(())
     }
@@ -1816,7 +1881,8 @@ impl Inner {
             peer_id: peer.device_id.clone(),
             peer_pubkey: peer.pubkey,
             dir,
-            ledger: Mutex::new(None),
+            ledger: Mutex::new(LedgerState::new(None)),
+            ledger_writer: Mutex::new(()),
             files: Mutex::new(states),
             invalid: Mutex::new(invalid),
             accepted: Mutex::new(None),
@@ -1849,7 +1915,7 @@ impl Inner {
         Ok(())
     }
 
-    fn respond_to_offer(&self, tid: [u8; 16], accept: Vec<u32>) -> Result<(), WoooshError> {
+    fn respond_to_offer(self: &Arc<Self>, tid: [u8; 16], accept: Vec<u32>) -> Result<(), WoooshError> {
         let rt = self
             .recvs
             .lock()
@@ -1902,9 +1968,12 @@ impl Inner {
                     },
                 );
             }
-            ledger.save(&rt.dir)?;
-            *rt.ledger.lock().unwrap() = Some(ledger);
+            *rt.ledger.lock().unwrap() = LedgerState {
+                dirty: true,
+                ..LedgerState::new(Some(ledger))
+            };
             drop(files);
+            rt.flush_ledger();
         }
         *rt.accepted.lock().unwrap() = Some(valid.iter().copied().collect());
         if !valid.is_empty() {
@@ -2011,7 +2080,8 @@ impl Inner {
                         peer_id: peer.device_id.clone(),
                         peer_pubkey: peer.pubkey,
                         dir,
-                        ledger: Mutex::new(Some(ledger)),
+                        ledger: Mutex::new(LedgerState::new(Some(ledger))),
+                        ledger_writer: Mutex::new(()),
                         files: Mutex::new(states),
                         invalid: Mutex::new(Vec::new()),
                         accepted: Mutex::new(Some(accepted)),
@@ -2124,6 +2194,7 @@ impl Inner {
         peer: Arc<Peer>,
         mut stream: RecvStream,
     ) -> Result<(), WoooshError> {
+        let mut buf = Vec::new();
         loop {
             let Some(hlen) = read_u32_or_eof(&mut stream).await? else {
                 return Ok(()); // clean FIN at a file boundary
@@ -2156,7 +2227,10 @@ impl Inner {
                 stream.stop(close_codes::UNTRUSTED_MSG);
                 return Err(WoooshError::Protocol("stream for unaccepted file".into()));
             }
-            let result = self.receive_one_file(&peer, &rt, &header, &mut stream).await;
+            let result = self.receive_one_file(&peer, &rt, &header, &mut stream, &mut buf).await;
+            if result.is_err() {
+                let _ = rt.flush_ledger().await;
+            }
             if let Err(e @ WoooshError::Io(_)) = &result {
                 let resumable = peer.trusted.load(Ordering::SeqCst);
                 if rt.cancelled.load(Ordering::SeqCst) || (!resumable && !self.remove_recv(&rt)) {
@@ -2177,8 +2251,8 @@ impl Inner {
 
     // CANCEL may overtake a fully queued small file. Consume up to its
     // boundary or FIN so later headers on the same stream remain readable.
-    async fn discard_file(stream: &mut RecvStream, mut remaining: u64) -> Result<(), WoooshError> {
-        let mut buf = vec![0; CHUNK];
+    async fn discard_file(stream: &mut RecvStream, mut remaining: u64, buf: &mut Vec<u8>) -> Result<(), WoooshError> {
+        grow_buffer(buf, remaining);
         while remaining > 0 {
             let n = remaining.min(CHUNK as u64) as usize;
             stream.read_exact(&mut buf[..n]).await
@@ -2194,6 +2268,7 @@ impl Inner {
         rt: &Arc<RecvTransfer>,
         header: &StreamHeader,
         stream: &mut RecvStream,
+        buf: &mut Vec<u8>,
     ) -> Result<(), WoooshError> {
         let fid = header.fid;
         let state = {
@@ -2232,7 +2307,7 @@ impl Inner {
         };
         let (size, expected_b3, mut hasher, verified_off, mime) = match state {
             Ok(state) => state,
-            Err(remaining) => return Self::discard_file(stream, remaining).await,
+            Err(remaining) => return Self::discard_file(stream, remaining, buf).await,
         };
         let _active = ActiveReceive { transfer: rt, fid };
 
@@ -2249,7 +2324,8 @@ impl Inner {
         let mut written = verified_off;
         let mut since_sync: u64 = 0;
         let mut since_progress: u64 = 0;
-        let mut buf = vec![0u8; CHUNK];
+        let mut last_progress = Instant::now();
+        grow_buffer(buf, remaining);
         let result: Result<(), WoooshError> = loop {
             if remaining == 0 {
                 break Ok(());
@@ -2263,7 +2339,7 @@ impl Inner {
             }
             if rt.cancelled_fids.lock().unwrap().contains(&fid) {
                 drop(file);
-                return Self::discard_file(stream, remaining - n as u64).await;
+                return Self::discard_file(stream, remaining - n as u64, buf).await;
             }
             hasher.update(&buf[..n]);
             if let Err(e) = file.write_all(&buf[..n]).await {
@@ -2286,9 +2362,13 @@ impl Inner {
                     break Err(WoooshError::Io(e.to_string()));
                 }
                 self.persist_verified_off(rt, fid, written);
+                let _ = rt.flush_ledger().await;
             }
-            if since_progress >= PROGRESS_INTERVAL {
+            if remaining > 0
+                && (since_progress >= PROGRESS_INTERVAL || last_progress.elapsed() >= PROGRESS_DELAY)
+            {
                 since_progress = 0;
+                last_progress = Instant::now();
                 self.emit_progress(rt, fid, written, size);
             }
         };
@@ -2303,7 +2383,15 @@ impl Inner {
                 if ok {
                     // Nothing leaves staging until the hash matches.
                     let Some(final_path) = self.finalize_file(rt, fid).await? else { return Ok(()) };
-                    self.persist_file_done(rt, fid, size);
+                    let due = rt.update_ledger(|ledger| {
+                        if let Some(lf) = ledger.files.get_mut(&fid) {
+                            lf.verified_off = size;
+                            lf.done = true;
+                        }
+                    });
+                    if due {
+                        let _ = rt.flush_ledger().await;
+                    }
                     self.emit_progress(rt, fid, size, size);
                     self.emit(CoreEvent::FileReady {
                         transfer_id: tid_hex(&rt.tid),
@@ -2323,6 +2411,7 @@ impl Inner {
                         st.done = true;
                         st.ok = Some(false);
                     }
+                    let _ = rt.flush_ledger().await;
                     peer.send_msg(Msg::Done {
                         tid: rt.tid,
                         fid,
@@ -2358,18 +2447,6 @@ impl Inner {
         });
     }
 
-    /// Best-effort: the ledger only accelerates a resume, and propagating a
-    /// write failure would strand every file queued on a pipelined slot.
-    fn write_ledger(&self, rt: &RecvTransfer, fid: u32, f: impl FnOnce(&mut LedgerFile)) {
-        let mut guard = rt.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ledger) = guard.as_mut() else { return };
-        let Some(lf) = ledger.files.get_mut(&fid) else { return };
-        f(lf);
-        if let Err(e) = ledger.save(&rt.dir) {
-            log::error!("ledger persist failed for transfer {}: {e}", tid_hex(&rt.tid));
-        }
-    }
-
     fn persist_verified_off(&self, rt: &RecvTransfer, fid: u32, off: u64) {
         {
             let mut files = rt.files.lock().unwrap();
@@ -2378,13 +2455,10 @@ impl Inner {
                 st.verified_off = off;
             }
         }
-        self.write_ledger(rt, fid, |lf| lf.verified_off = off);
-    }
-
-    fn persist_file_done(&self, rt: &RecvTransfer, fid: u32, size: u64) {
-        self.write_ledger(rt, fid, |lf| {
-            lf.verified_off = size;
-            lf.done = true;
+        rt.update_ledger(|ledger| {
+            if let Some(lf) = ledger.files.get_mut(&fid) {
+                lf.verified_off = off;
+            }
         });
     }
 
@@ -2445,19 +2519,33 @@ impl Inner {
         true
     }
 
-    fn maybe_recv_complete(&self, rt: &Arc<RecvTransfer>) {
-        let (all_done, okc, fc) = {
+    fn maybe_recv_complete(self: &Arc<Self>, rt: &Arc<RecvTransfer>) {
+        let (okc, fc) = {
             let files = rt.files.lock().unwrap();
             let acc = rt.accepted.lock().unwrap();
             let Some(acc) = acc.as_ref() else { return };
             let all = acc.iter().all(|f| {
                 files.get(f).is_none_or(|s| s.done && !s.awaiting_empty_header)
             });
+            if !all { return; }
             let okc = acc.iter().filter(|fid| files[fid].ok == Some(true)).count() as u32;
             let fc = acc.len() as u32 - okc;
-            (all, okc, fc)
+            (okc, fc)
         };
-        if all_done && self.remove_recv(rt) && !rt.replay_only {
+        if rt.replay_only {
+            self.remove_recv(rt);
+            return;
+        }
+        let inner = self.clone();
+        let rt = rt.clone();
+        tokio::task::spawn_blocking(move || {
+            rt.save_ledger();
+            inner.finish_recv(&rt, okc, fc);
+        });
+    }
+
+    fn finish_recv(&self, rt: &Arc<RecvTransfer>, okc: u32, fc: u32) {
+        if self.remove_recv(rt) {
             let mut recent = self.completed_recvs.lock().unwrap();
             recent.retain(|(id, _)| id != &rt.tid);
             recent.push_back((rt.tid, TransferStats {
@@ -2536,7 +2624,7 @@ impl Inner {
                     .unwrap_or(0);
                 let mut hasher = blake3::Hasher::new();
                 let mut f = std::fs::File::open(&p)?;
-                std::io::copy(&mut f, &mut hasher)?;
+                hasher.update_reader(&mut f)?;
                 Ok((md.len(), *hasher.finalize().as_bytes(), mtime))
             })
             .await
@@ -2746,6 +2834,7 @@ impl Inner {
             let offsets = offsets.clone();
             workers.push(tokio::spawn(async move {
                 let mut shared = None;
+                let mut buf = Vec::new();
                 loop {
                     let big_fid = big.lock().unwrap().pop_front();
                     let Some(fid) = big_fid.or_else(|| small.lock().unwrap().pop_front()) else { break };
@@ -2764,7 +2853,7 @@ impl Inner {
                                 break;
                             }
                         }
-                        result = inner.send_one_file(&st, fid, off, &peer, slot) => result?,
+                        result = inner.send_one_file(&st, fid, off, &peer, slot, &mut buf) => result?,
                     }
                     if let Some(mut stream) = dedicated {
                         stream.finish();
@@ -2843,6 +2932,7 @@ impl Inner {
         off: u64,
         peer: &Peer,
         slot: &mut Option<SendStream>,
+        buf: &mut Vec<u8>,
     ) -> Result<(), WoooshError> {
         if slot.is_none() {
             *slot = Some(peer.conn.open_uni().await
@@ -2872,9 +2962,24 @@ impl Inner {
             file.seek(std::io::SeekFrom::Start(off)).await?;
         }
         let mut remaining = size - off;
+        let emit_progress = |sent: u64| {
+            let elapsed = st.started_at.lock().unwrap().elapsed().as_secs_f64();
+            let attempt = st.bytes_this_attempt.load(Ordering::SeqCst);
+            let rate = if elapsed > 0.0 { attempt as f64 / elapsed } else { 0.0 };
+            let eta = if rate > 0.0 { ((size - sent) as f64 / rate) as u64 } else { 0 };
+            self.emit(CoreEvent::Progress {
+                transfer_id: tid_hex(&st.tid),
+                file_id: fid,
+                bytes_done: sent,
+                total_bytes: size,
+                rate_bps: rate as u64,
+                eta_secs: eta,
+            });
+        };
         let mut sent = off;
         let mut since_progress = 0u64;
-        let mut buf = vec![0u8; CHUNK];
+        let mut last_progress = Instant::now();
+        grow_buffer(buf, remaining);
         while remaining > 0 {
             if st.cancelled.load(Ordering::SeqCst) {
                 return Err(WoooshError::Transfer("cancelled".into()));
@@ -2889,22 +2994,15 @@ impl Inner {
             sent += n as u64;
             since_progress += n as u64;
             st.bytes_this_attempt.fetch_add(n as u64, Ordering::SeqCst);
-            if since_progress >= PROGRESS_INTERVAL {
+            if remaining > 0
+                && (since_progress >= PROGRESS_INTERVAL || last_progress.elapsed() >= PROGRESS_DELAY)
+            {
                 since_progress = 0;
-                let elapsed = st.started_at.lock().unwrap().elapsed().as_secs_f64();
-                let attempt = st.bytes_this_attempt.load(Ordering::SeqCst);
-                let rate = if elapsed > 0.0 { attempt as f64 / elapsed } else { 0.0 };
-                let eta = if rate > 0.0 { ((size - sent) as f64 / rate) as u64 } else { 0 };
-                self.emit(CoreEvent::Progress {
-                    transfer_id: tid_hex(&st.tid),
-                    file_id: fid,
-                    bytes_done: sent,
-                    total_bytes: size,
-                    rate_bps: rate as u64,
-                    eta_secs: eta,
-                });
+                last_progress = Instant::now();
+                emit_progress(sent);
             }
         }
+        emit_progress(size);
         Ok(())
     }
 }

@@ -677,7 +677,19 @@ fn transfer_empty_file_alone_and_with_data() {
             _ => None,
         });
         assert_eq!(fids.len(), files.len());
-        r.core.respond_to_offer(tid.clone(), fids).unwrap();
+        r.core.respond_to_offer(tid.clone(), fids.clone()).unwrap();
+
+        let mut progress = Vec::new();
+        for _ in &files {
+            progress.push(wait_for(&s.rx, timeout, "sender final progress", |e| match e {
+                CoreEvent::Progress { transfer_id, file_id, bytes_done, total_bytes, .. }
+                    if transfer_id == &tid && bytes_done == total_bytes => Some((*file_id, *bytes_done)),
+                _ => None,
+            }));
+        }
+        for (fid, (_, contents)) in fids.iter().zip(&files) {
+            assert!(progress.contains(&(*fid, contents.len() as u64)));
+        }
 
         let mut ready = Vec::new();
         for _ in &files {
@@ -759,6 +771,38 @@ fn concurrent_files_with_the_same_name_preserve_every_payload() {
     actual.sort();
     expected.sort();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn ledger_write_failure_does_not_interrupt_pipelined_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let paths = (0..12).map(|i| {
+        let path = tmp.path().join(format!("{i}.txt"));
+        std::fs::write(&path, b"hello").unwrap();
+        path.to_string_lossy().into_owned()
+    }).collect();
+    let pid = s.core.connect_peer(r.addr(), None).unwrap();
+    let tid = s.core.send(pid, paths).unwrap();
+    let timeout = Duration::from_secs(15);
+    let fids = wait_for(&r.rx, timeout, "offer", |e| match e {
+        CoreEvent::IncomingOffer { transfer_id, files, .. } if transfer_id == &tid => {
+            Some(files.iter().map(|f| f.fid).collect())
+        }
+        _ => None,
+    });
+    // Block only the ledger rename, including the first save on acceptance.
+    std::fs::create_dir_all(r.staging().join(&tid).join("ledger.json")).unwrap();
+    r.core.respond_to_offer(tid.clone(), fids).unwrap();
+    for node in [&r, &s] {
+        let counts = wait_for(&node.rx, timeout, "completion", |e| match e {
+            CoreEvent::TransferDone { transfer_id, ok_files, failed_files, .. }
+                if transfer_id == &tid => Some((*ok_files, *failed_files)),
+            _ => None,
+        });
+        assert_eq!(counts, (12, 0));
+    }
 }
 
 #[test]
@@ -886,6 +930,16 @@ fn transfer_200mib_and_500_small_files() {
         },
     );
     assert_eq!((ok_r, fail_r), (501, 0));
+    // Completion must drain pending updates from every slot before a cold resume.
+    let ledger: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(r.staging().join(&tid).join("ledger.json")).unwrap(),
+    ).unwrap();
+    let entries = ledger["files"].as_object().unwrap();
+    assert_eq!(entries.len(), 501);
+    for entry in entries.values() {
+        assert_eq!(entry["done"], true);
+        assert_eq!(entry["verified_off"], entry["size"]);
+    }
     let (ok_s, fail_s, dur_s) = wait_for(
         &s.rx,
         Duration::from_secs(120),
