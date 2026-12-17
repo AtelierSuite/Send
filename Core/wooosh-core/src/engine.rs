@@ -183,7 +183,20 @@ struct RecvFileState {
     active: bool,
 }
 
+struct ActiveReceive<'a> {
+    transfer: &'a RecvTransfer,
+    fid: u32,
+}
+
+impl Drop for ActiveReceive<'_> {
+    fn drop(&mut self) {
+        let mut files = self.transfer.files.lock().unwrap();
+        files.get_mut(&self.fid).unwrap().active = false;
+    }
+}
+
 struct RecvTransfer {
+    finalize_lock: tokio::sync::Mutex<()>,
     tid: [u8; 16],
     peer_id: String,
     peer_pubkey: [u8; 32],
@@ -1705,6 +1718,7 @@ impl Inner {
         }
         let rt = Arc::new(RecvTransfer {
             tid,
+            finalize_lock: tokio::sync::Mutex::new(()),
             peer_id: peer.device_id.clone(),
             peer_pubkey: peer.pubkey,
             dir,
@@ -1882,6 +1896,7 @@ impl Inner {
                     }
                     let rt = Arc::new(RecvTransfer {
                         tid,
+                        finalize_lock: tokio::sync::Mutex::new(()),
                         peer_id: peer.device_id.clone(),
                         peer_pubkey: peer.pubkey,
                         dir,
@@ -2018,7 +2033,15 @@ impl Inner {
                 stream.stop(close_codes::UNTRUSTED_MSG);
                 return Err(WoooshError::Protocol("stream for unaccepted file".into()));
             }
-            self.receive_one_file(&peer, &rt, &header, &mut stream).await?;
+            let result = self.receive_one_file(&peer, &rt, &header, &mut stream).await;
+            if let Err(e @ WoooshError::Io(_)) = &result {
+                self.emit(CoreEvent::TransferError {
+                    transfer_id: tid_hex(&rt.tid),
+                    error: e.to_string(),
+                    resumable: peer.trusted.load(Ordering::SeqCst),
+                });
+            }
+            result?;
             if rt.cancelled.load(Ordering::SeqCst) {
                 return Ok(());
             }
@@ -2053,10 +2076,14 @@ impl Inner {
                     header.off, st.verified_off
                 )));
             }
+            if st.verified_off > st.meta.size {
+                return Err(WoooshError::Protocol(format!("offset exceeds size for fid {fid}")));
+            }
             st.active = true;
             let hasher = st.hasher.take().unwrap_or_default();
             (st.meta.size, st.meta.b3, hasher, st.verified_off, st.meta.mime.clone())
         };
+        let _active = ActiveReceive { transfer: rt, fid };
 
         let part = rt.dir.join(format!("{fid}.part"));
         let mut file = tokio::fs::OpenOptions::new()
@@ -2093,9 +2120,9 @@ impl Inner {
             since_progress += n as u64;
             rt.bytes_this_attempt.fetch_add(n as u64, Ordering::SeqCst);
 
-            // Ledger fsync every 16 MiB (§6). Failures must `break Err`: `?`
-            // skips cleanup and leaves the file pinned `active`.
-            if since_sync >= FSYNC_INTERVAL {
+            // A full-size resume offset tells the sender to skip the file, even
+            // if finalization failed. Only persist it with the done flag.
+            if since_sync >= FSYNC_INTERVAL && remaining > 0 {
                 since_sync = 0;
                 if let Err(e) = file.flush().await {
                     break Err(WoooshError::Io(e.to_string()));
@@ -2128,7 +2155,6 @@ impl Inner {
                         st.done = true;
                         st.ok = Some(true);
                         st.verified_off = size;
-                        st.active = false;
                     }
                     self.emit_progress(rt, fid, size, size);
                     self.emit(CoreEvent::FileReady {
@@ -2144,7 +2170,6 @@ impl Inner {
                         let st = files.get_mut(&fid).unwrap();
                         st.done = true;
                         st.ok = Some(false);
-                        st.active = false;
                     }
                     peer.send_msg(Msg::Done {
                         tid: rt.tid,
@@ -2157,19 +2182,9 @@ impl Inner {
                 Ok(())
             }
             Err(e) => {
-                // Persist what we have so a resume can pick up from here.
-                let _ = file.flush().await;
-                let _ = file.sync_data().await;
-                drop(file);
-                let safe_off = written; // flushed + synced above
-                self.persist_verified_off(rt, fid, safe_off);
-                {
-                    let mut files = rt.files.lock().unwrap();
-                    if let Some(st) = files.get_mut(&fid) {
-                        st.verified_off = safe_off;
-                        st.hasher = None; // re-hash the prefix on resume
-                        st.active = false;
-                    }
+                // Keep the previous checkpoint if the new prefix could not be synced.
+                if file.flush().await.is_ok() && file.sync_data().await.is_ok() {
+                    self.persist_verified_off(rt, fid, written);
                 }
                 Err(e)
             }
@@ -2236,8 +2251,10 @@ impl Inner {
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+        // Slot streams share the namespace until rename publishes the chosen name.
+        let _lock = rt.finalize_lock.lock().await;
         // Collisions append " (2)", " (3)"… — never overwrite.
-        if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+        if tokio::fs::try_exists(&dest).await? {
             let stem = dest
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
@@ -2248,7 +2265,7 @@ impl Inner {
                     Some(e) => dest.with_file_name(format!("{stem} ({i}).{e}")),
                     None => dest.with_file_name(format!("{stem} ({i})")),
                 };
-                if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+                if !tokio::fs::try_exists(&candidate).await? {
                     dest = candidate;
                     break;
                 }

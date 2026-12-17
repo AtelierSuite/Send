@@ -544,6 +544,89 @@ fn transfer_empty_file_alone_and_with_data() {
 }
 
 #[test]
+fn concurrent_files_with_the_same_name_preserve_every_payload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let mut paths = Vec::new();
+    let mut expected = Vec::new();
+    for seed in 0..8 {
+        let dir = tmp.path().join(seed.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("same.txt");
+        write_random_file(&path, MIB, seed);
+        expected.push(b3_of(&path));
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let pid = s.core.pair_with_qr(r.core.begin_pairing_qr().unwrap()).unwrap();
+    let tid = s.core.send(pid, paths).unwrap();
+    let timeout = Duration::from_secs(15);
+    let fids = wait_for(&r.rx, timeout, "offer", |e| match e {
+        CoreEvent::IncomingOffer { transfer_id, files, .. } if transfer_id == &tid => {
+            Some(files.iter().map(|f| f.fid).collect())
+        }
+        _ => None,
+    });
+    r.core.respond_to_offer(tid.clone(), fids).unwrap();
+    let counts = wait_for(&r.rx, timeout, "completion", |e| match e {
+        CoreEvent::TransferDone { transfer_id, ok_files, failed_files, .. } if transfer_id == &tid => {
+            Some((*ok_files, *failed_files))
+        }
+        _ => None,
+    });
+    assert_eq!(counts, (8, 0));
+    let dir = r.staging().join(&tid).join("files");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 8);
+    let mut actual = vec![b3_of(&dir.join("same.txt"))];
+    for i in 2..=8 {
+        actual.push(b3_of(&dir.join(format!("same ({i}).txt"))));
+    }
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn resume_after_finalize_io_error_in_the_same_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let path = tmp.path().join("data.bin");
+    // End exactly on a checkpoint boundary, with one earlier prefix to resume.
+    write_random_file(&path, 32 * MIB, 42);
+    let pid = s.core.pair_with_qr(r.core.begin_pairing_qr().unwrap()).unwrap();
+    let tid = s.core.send(pid.clone(), vec![path.to_string_lossy().into_owned()]).unwrap();
+    let timeout = Duration::from_secs(15);
+    let fid = wait_for(&r.rx, timeout, "offer", |e| match e {
+        CoreEvent::IncomingOffer { transfer_id, files, .. } if transfer_id == &tid => {
+            Some(files[0].fid)
+        }
+        _ => None,
+    });
+    // Preallocation succeeds, but the destination directory cannot be created.
+    let dir = r.staging().join(&tid);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = dir.join("files");
+    std::fs::write(&files, b"blocked").unwrap();
+    r.core.respond_to_offer(tid.clone(), vec![fid]).unwrap();
+    wait_for(&r.rx, timeout, "resumable I/O error", |e| match e {
+        CoreEvent::TransferError { transfer_id, resumable: true, error }
+            if transfer_id == &tid && error.starts_with("i/o error") => Some(()),
+        _ => None,
+    });
+    std::fs::remove_file(&files).unwrap();
+    s.core.resume_transfer(pid, tid.clone()).unwrap();
+    let bytes = wait_for(&s.rx, timeout, "resumed completion", |e| match e {
+        CoreEvent::TransferDone { transfer_id, bytes_transferred, .. } if transfer_id == &tid => {
+            Some(*bytes_transferred)
+        }
+        _ => None,
+    });
+    assert_eq!(bytes, 16 * MIB);
+    assert_eq!(b3_of(&files.join("data.bin")), b3_of(&path));
+}
+
+#[test]
 fn transfer_200mib_and_500_small_files() {
     let tmp = tempfile::tempdir().unwrap();
     let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
