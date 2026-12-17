@@ -125,6 +125,7 @@ struct SendTransfer {
     control_changed: Notify,
     resume_replies: AtomicU64,
     cancelled: AtomicBool,
+    cancelled_fids: Mutex<HashSet<u32>>,
     bytes_this_attempt: AtomicU64,
     resumed_from: AtomicU64,
     started_at: Mutex<Instant>,
@@ -148,6 +149,7 @@ impl SendTransfer {
             control_changed: Notify::new(),
             resume_replies: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
+            cancelled_fids: Mutex::new(HashSet::new()),
             bytes_this_attempt: AtomicU64::new(0),
             resumed_from: AtomicU64::new(0),
             started_at: Mutex::new(Instant::now()),
@@ -157,6 +159,18 @@ impl SendTransfer {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.control_changed.notify_waiters();
+    }
+
+    async fn file_cancelled(&self, fid: u32) {
+        loop {
+            let changed = self.control_changed.notified();
+            if self.cancelled.load(Ordering::SeqCst)
+                || self.cancelled_fids.lock().unwrap().contains(&fid)
+            {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// None means cancellation already emitted the terminal event.
@@ -218,6 +232,9 @@ impl Drop for ActiveReceive<'_> {
     fn drop(&mut self) {
         let mut files = self.transfer.files.lock().unwrap();
         files.get_mut(&self.fid).unwrap().active = false;
+        if self.transfer.cancelled_fids.lock().unwrap().contains(&self.fid) {
+            let _ = std::fs::remove_file(self.transfer.dir.join(format!("{}.part", self.fid)));
+        }
     }
 }
 
@@ -234,6 +251,7 @@ struct RecvTransfer {
     invalid: Mutex<Vec<(u32, String)>>,
     accepted: Mutex<Option<HashSet<u32>>>,
     cancelled: AtomicBool,
+    cancelled_fids: Mutex<HashSet<u32>>,
     bytes_this_attempt: AtomicU64,
     started_at: Mutex<Instant>,
     total: u64,
@@ -903,6 +921,10 @@ impl Engine {
 
     pub fn cancel(&self, tid: [u8; 16], fid: Option<u32>) -> Result<(), WoooshError> {
         let inner = &self.inner;
+        if let Some(fid) = fid {
+            return inner.cancel_file(tid, fid, None)
+                .ok_or_else(|| WoooshError::UnknownTransfer(tid_hex(&tid)));
+        }
         let peer_id = if let Some(st) = inner.sends.lock().unwrap().remove(&tid) {
             st.cancel();
             st.peer_id.clone()
@@ -1477,7 +1499,7 @@ impl Inner {
                 });
             }
 
-            Msg::Offer { tid, files, total, note } => {
+            Msg::Offer { tid, files, note, .. } => {
                 let vis = self.cfg.lock().unwrap().visibility.clone();
                 // §9.4: `trusted` is false even for a legitimate transfer.
                 let invited = peer.ticket_authorized.load(Ordering::SeqCst);
@@ -1485,7 +1507,7 @@ impl Inner {
                     peer.conn.close(close_codes::PAIRING_REQUIRED, b"PAIRING_REQUIRED");
                     return Ok(());
                 }
-                self.handle_offer(peer, tid, files, total, note)?;
+                self.handle_offer(peer, tid, files, note)?;
             }
             Msg::Decision { tid, accept } => {
                 let st = self.sends.lock().unwrap().get(&tid).cloned();
@@ -1537,17 +1559,26 @@ impl Inner {
                 let st = self.sends.lock().unwrap().get(&tid).cloned();
                 match st {
                     Some(st) if st.peer_id == peer.device_id => {
-                        st.done.lock().unwrap().insert(fid, (ok, err));
+                        st.done.lock().unwrap().entry(fid).or_insert((ok, err));
                         st.control_changed.notify_waiters();
                     }
                     _ => {
-                        if !trusted {
+                        // Local cancellation can complete the send before its DONE arrives.
+                        if !trusted && !self.completed_sends.lock().unwrap().iter().any(|st| {
+                            st.tid == tid && st.peer_id == peer.device_id
+                                && st.cancelled_fids.lock().unwrap().contains(&fid)
+                        }) {
                             self.untrusted_violation(peer, "DONE");
                         }
                     }
                 }
             }
-            Msg::Cancel { tid, fid: _ } => {
+            Msg::Cancel { tid, fid: Some(fid) } => {
+                if self.cancel_file(tid, fid, Some(peer)).is_none() && !trusted {
+                    self.untrusted_violation(peer, "CANCEL");
+                }
+            }
+            Msg::Cancel { tid, fid: None } => {
                 let send = {
                     let mut map = self.sends.lock().unwrap();
                     map.get(&tid).is_some_and(|st| st.peer_id == peer.device_id)
@@ -1654,12 +1685,63 @@ impl Inner {
         });
     }
 
+    fn cancel_file(&self, tid: [u8; 16], fid: u32, remote: Option<&Peer>) -> Option<()> {
+        let matches_peer = |id: &str| remote.is_none_or(|peer| peer.device_id == id);
+        let send = self.sends.lock().unwrap().get(&tid).cloned();
+        if let Some(st) = send.filter(|st| matches_peer(&st.peer_id)) {
+            if st.files.contains_key(&fid) {
+                let mut done = st.done.lock().unwrap();
+                if !done.contains_key(&fid) {
+                    if remote.is_none() {
+                        if let Ok(peer) = self.get_peer(&st.peer_id) {
+                            peer.send_msg(Msg::Cancel { tid, fid: Some(fid) });
+                        }
+                    }
+                    st.cancelled_fids.lock().unwrap().insert(fid);
+                    done.insert(fid, (false, Some("cancelled".into())));
+                    st.control_changed.notify_waiters();
+                }
+            }
+            return Some(());
+        }
+
+        let rt = self.recvs.lock().unwrap().get(&tid).cloned()?;
+        if !matches_peer(&rt.peer_id) {
+            return None;
+        }
+        {
+            let mut files = rt.files.lock().unwrap();
+            let Some(file) = files.get_mut(&fid) else { return Some(()) };
+            if file.ok.is_some() || rt.accepted.lock().unwrap().as_ref().is_some_and(|a| !a.contains(&fid)) {
+                return Some(());
+            }
+            rt.cancelled_fids.lock().unwrap().insert(fid);
+            file.done = true;
+            file.ok = Some(false);
+            file.verified_off = 0;
+        }
+        if let Ok(peer) = self.get_peer(&rt.peer_id) {
+            if remote.is_none() {
+                peer.send_msg(Msg::Cancel { tid, fid: Some(fid) });
+            }
+            peer.send_msg(Msg::Done { tid, fid, ok: false, err: Some("cancelled".into()) });
+        }
+        let _ = std::fs::remove_file(rt.dir.join(format!("{fid}.part")));
+        if let Some(ledger) = rt.ledger.lock().unwrap().as_mut() {
+            ledger.files.remove(&fid);
+            if let Err(e) = ledger.save(&rt.dir) {
+                log::error!("could not persist cancellation: {e}");
+            }
+        }
+        self.maybe_recv_complete(&rt);
+        Some(())
+    }
+
     fn handle_offer(
         self: &Arc<Self>,
         peer: &Arc<Peer>,
         tid: [u8; 16],
         files: Vec<FileMeta>,
-        total: u64,
         _note: Option<String>,
     ) -> Result<(), WoooshError> {
         // The cap is enforced on both ends (PROTOCOL.md §9.6): the relay spent
@@ -1677,7 +1759,13 @@ impl Inner {
         let mut states = BTreeMap::new();
         let mut invalid = Vec::new();
         let mut offered = Vec::new();
+        let mut seen = HashSet::new();
+        let mut total = 0u64;
         for f in files {
+            if !seen.insert(f.fid) {
+                peer.send_msg(Msg::Decision { tid, accept: Vec::new() });
+                return Ok(());
+            }
             // Receiver-side sanitization (PROTOCOL.md §5).
             let safe_name = match sanitize::sanitize_name(&f.name) {
                 Ok(n) => n,
@@ -1696,6 +1784,7 @@ impl Inner {
                 },
                 None => None,
             };
+            total = total.saturating_add(f.size);
             offered.push(OfferedFile {
                 fid: f.fid,
                 name: safe_name.clone(),
@@ -1730,11 +1819,19 @@ impl Inner {
             invalid: Mutex::new(invalid),
             accepted: Mutex::new(None),
             cancelled: AtomicBool::new(false),
+            cancelled_fids: Mutex::new(HashSet::new()),
             bytes_this_attempt: AtomicU64::new(0),
             started_at: Mutex::new(Instant::now()),
             total,
         });
-        self.recvs.lock().unwrap().insert(tid, rt);
+        {
+            let mut recvs = self.recvs.lock().unwrap();
+            if recvs.contains_key(&tid) {
+                peer.send_msg(Msg::Decision { tid, accept: Vec::new() });
+                return Ok(());
+            }
+            recvs.insert(tid, rt);
+        }
         let dn = peer.dn.lock().unwrap().clone();
         self.emit(CoreEvent::IncomingOffer {
             transfer_id: tid_hex(&tid),
@@ -1776,6 +1873,9 @@ impl Inner {
             let files = rt.files.lock().unwrap();
             for fid in &valid {
                 let st = &files[fid];
+                if st.done {
+                    continue;
+                }
                 let part = rt.dir.join(format!("{fid}.part"));
                 let f = std::fs::OpenOptions::new()
                     .create(true)
@@ -1800,9 +1900,9 @@ impl Inner {
                     },
                 );
             }
-            drop(files);
             ledger.save(&rt.dir)?;
             *rt.ledger.lock().unwrap() = Some(ledger);
+            drop(files);
         }
         *rt.accepted.lock().unwrap() = Some(valid.iter().copied().collect());
         if !valid.is_empty() {
@@ -1819,7 +1919,7 @@ impl Inner {
                         mime: s.meta.mime.clone(),
                     })
                     .collect();
-                let total = files.iter().map(|f| f.size).sum();
+                let total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
                 (files, total)
             };
             self.emit(CoreEvent::TransferStarted {
@@ -1834,6 +1934,7 @@ impl Inner {
             self.remove_recv(&rt);
         }
         peer.send_msg(Msg::Decision { tid, accept: valid });
+        self.maybe_recv_complete(&rt);
         for (fid, err) in rt.invalid.lock().unwrap().drain(..) {
             peer.send_msg(Msg::Done { tid, fid, ok: false, err: Some(err) });
         }
@@ -1873,7 +1974,7 @@ impl Inner {
                     let mut total = 0u64;
                     for (fid, lf) in &ledger.files {
                         accepted.insert(*fid);
-                        total += lf.size;
+                        total = total.saturating_add(lf.size);
                         let b3: [u8; 32] = hex::decode(&lf.b3_hex)
                             .ok()
                             .and_then(|v| v.try_into().ok())
@@ -1913,6 +2014,7 @@ impl Inner {
                         invalid: Mutex::new(Vec::new()),
                         accepted: Mutex::new(Some(accepted)),
                         cancelled: AtomicBool::new(false),
+                        cancelled_fids: Mutex::new(HashSet::new()),
                         bytes_this_attempt: AtomicU64::new(0),
                         started_at: Mutex::new(Instant::now()),
                         total,
@@ -1932,6 +2034,9 @@ impl Inner {
                 let st = &files[&fid];
                 (st.meta.size, st.verified_off, st.done)
             };
+            if rt.cancelled_fids.lock().unwrap().contains(&fid) {
+                continue;
+            }
             if done {
                 have.push(ResumeHave { fid, verified_off: size });
                 continue;
@@ -1972,7 +2077,7 @@ impl Inner {
                 })
                 .collect();
             if !files.is_empty() {
-                let total = files.iter().map(|f| f.size).sum();
+                let total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
                 self.emit(CoreEvent::TransferStarted {
                     transfer_id: tid_hex(&tid),
                     peer_id: rt.peer_id.clone(),
@@ -1985,7 +2090,7 @@ impl Inner {
         // Offset zero makes completed empty files indistinguishable from
         // unfinished ones. Keep the receive alive for their repeated headers.
         for file in rt.files.lock().unwrap().values_mut() {
-            file.awaiting_empty_header = file.done && file.meta.size == 0;
+            file.awaiting_empty_header = file.ok == Some(true) && file.meta.size == 0;
         }
         if rt.replay_only {
             self.maybe_recv_complete(&rt);
@@ -2068,6 +2173,19 @@ impl Inner {
         }
     }
 
+    // CANCEL may overtake a fully queued small file. Consume up to its
+    // boundary or FIN so later headers on the same stream remain readable.
+    async fn discard_file(stream: &mut RecvStream, mut remaining: u64) -> Result<(), WoooshError> {
+        let mut buf = vec![0; CHUNK];
+        while remaining > 0 {
+            let n = remaining.min(CHUNK as u64) as usize;
+            stream.read_exact(&mut buf[..n]).await
+                .map_err(|e| WoooshError::Transfer(format!("cancelled stream: {e}")))?;
+            remaining -= n as u64;
+        }
+        Ok(())
+    }
+
     async fn receive_one_file(
         self: &Arc<Self>,
         peer: &Arc<Peer>,
@@ -2076,7 +2194,7 @@ impl Inner {
         stream: &mut RecvStream,
     ) -> Result<(), WoooshError> {
         let fid = header.fid;
-        let (size, expected_b3, mut hasher, verified_off, mime) = {
+        let state = {
             let mut files = rt.files.lock().unwrap();
             let st = files
                 .get_mut(&fid)
@@ -2090,21 +2208,29 @@ impl Inner {
                 peer.send_msg(Msg::Done { tid: rt.tid, fid, ok: true, err: None });
                 return Ok(());
             }
-            if st.done || st.active {
-                return Err(WoooshError::Protocol(format!("fid {fid} already handled")));
+            if rt.cancelled_fids.lock().unwrap().contains(&fid) {
+                Err(st.meta.size.saturating_sub(header.off))
+            } else {
+                if st.done || st.active {
+                    return Err(WoooshError::Protocol(format!("fid {fid} already handled")));
+                }
+                if header.off != st.verified_off {
+                    return Err(WoooshError::Protocol(format!(
+                        "offset mismatch for fid {fid}: sender {} vs ledger {}",
+                        header.off, st.verified_off
+                    )));
+                }
+                if st.verified_off > st.meta.size {
+                    return Err(WoooshError::Protocol(format!("offset exceeds size for fid {fid}")));
+                }
+                st.active = true;
+                let hasher = st.hasher.take().unwrap_or_default();
+                Ok((st.meta.size, st.meta.b3, hasher, st.verified_off, st.meta.mime.clone()))
             }
-            if header.off != st.verified_off {
-                return Err(WoooshError::Protocol(format!(
-                    "offset mismatch for fid {fid}: sender {} vs ledger {}",
-                    header.off, st.verified_off
-                )));
-            }
-            if st.verified_off > st.meta.size {
-                return Err(WoooshError::Protocol(format!("offset exceeds size for fid {fid}")));
-            }
-            st.active = true;
-            let hasher = st.hasher.take().unwrap_or_default();
-            (st.meta.size, st.meta.b3, hasher, st.verified_off, st.meta.mime.clone())
+        };
+        let (size, expected_b3, mut hasher, verified_off, mime) = match state {
+            Ok(state) => state,
+            Err(remaining) => return Self::discard_file(stream, remaining).await,
         };
         let _active = ActiveReceive { transfer: rt, fid };
 
@@ -2132,6 +2258,10 @@ impl Inner {
             let n = std::cmp::min(remaining, CHUNK as u64) as usize;
             if let Err(e) = stream.read_exact(&mut buf[..n]).await {
                 break Err(WoooshError::Transfer(format!("stream read: {e}")));
+            }
+            if rt.cancelled_fids.lock().unwrap().contains(&fid) {
+                drop(file);
+                return Self::discard_file(stream, remaining - n as u64).await;
             }
             hasher.update(&buf[..n]);
             if let Err(e) = file.write_all(&buf[..n]).await {
@@ -2170,15 +2300,8 @@ impl Inner {
                 let ok = actual.as_bytes() == &expected_b3;
                 if ok {
                     // Nothing leaves staging until the hash matches.
-                    let final_path = self.finalize_file(rt, fid).await?;
+                    let Some(final_path) = self.finalize_file(rt, fid).await? else { return Ok(()) };
                     self.persist_file_done(rt, fid, size);
-                    {
-                        let mut files = rt.files.lock().unwrap();
-                        let st = files.get_mut(&fid).unwrap();
-                        st.done = true;
-                        st.ok = Some(true);
-                        st.verified_off = size;
-                    }
                     self.emit_progress(rt, fid, size, size);
                     self.emit(CoreEvent::FileReady {
                         transfer_id: tid_hex(&rt.tid),
@@ -2187,10 +2310,14 @@ impl Inner {
                         kind: kind_for_mime(&mime),
                     });
                     peer.send_msg(Msg::Done { tid: rt.tid, fid, ok: true, err: None });
+                    rt.files.lock().unwrap().get_mut(&fid).unwrap().done = true;
                 } else {
                     {
                         let mut files = rt.files.lock().unwrap();
                         let st = files.get_mut(&fid).unwrap();
+                        if st.done {
+                            return Ok(());
+                        }
                         st.done = true;
                         st.ok = Some(false);
                     }
@@ -2245,6 +2372,7 @@ impl Inner {
         {
             let mut files = rt.files.lock().unwrap();
             if let Some(st) = files.get_mut(&fid) {
+                if st.done { return; }
                 st.verified_off = off;
             }
         }
@@ -2259,7 +2387,7 @@ impl Inner {
     }
 
     /// The shell routes the file from staging on `FileReady`.
-    async fn finalize_file(&self, rt: &RecvTransfer, fid: u32) -> Result<PathBuf, WoooshError> {
+    async fn finalize_file(&self, rt: &RecvTransfer, fid: u32) -> Result<Option<PathBuf>, WoooshError> {
         let (part, mut dest) = {
             let files = rt.files.lock().unwrap();
             let st = &files[&fid];
@@ -2294,8 +2422,16 @@ impl Inner {
                 }
             }
         }
-        tokio::fs::rename(&part, &dest).await?;
-        Ok(dest)
+        // Publish and mark success atomically with respect to cancellation.
+        let mut files = rt.files.lock().unwrap();
+        let st = files.get_mut(&fid).unwrap();
+        if st.done {
+            return Ok(None);
+        }
+        std::fs::rename(&part, &dest)?;
+        st.ok = Some(true);
+        st.verified_off = st.meta.size;
+        Ok(Some(dest))
     }
 
     fn remove_recv(&self, rt: &Arc<RecvTransfer>) -> bool {
@@ -2315,8 +2451,8 @@ impl Inner {
             let all = acc.iter().all(|f| {
                 files.get(f).is_none_or(|s| s.done && !s.awaiting_empty_header)
             });
-            let okc = files.values().filter(|s| s.ok == Some(true)).count() as u32;
-            let fc = files.values().filter(|s| s.ok == Some(false)).count() as u32;
+            let okc = acc.iter().filter(|fid| files[fid].ok == Some(true)).count() as u32;
+            let fc = acc.len() as u32 - okc;
             (all, okc, fc)
         };
         if all_done && self.remove_recv(rt) && !rt.replay_only {
@@ -2341,6 +2477,16 @@ impl Inner {
         }
     }
 
+    async fn is_relayed(&self, peer: &Peer) -> bool {
+        if !peer.conn.is_internet() {
+            return false;
+        }
+        // Which limits apply cannot be decided until punching resolves. A
+        // forced relay (tests) never resolves, so it skips the wait.
+        let wait = if self.force_relay.load(Ordering::SeqCst) { Duration::ZERO } else { DIRECT_PATH_TIMEOUT };
+        !peer.conn.wait_for_direct(wait).await
+    }
+
     async fn run_send(
         self: Arc<Self>,
         tid: [u8; 16],
@@ -2357,10 +2503,7 @@ impl Inner {
                 "refusing to send to an internet peer that has not redeemed a ticket".into(),
             ));
         }
-        // Which limits apply cannot be decided until punching resolves. A
-        // forced relay (tests) never resolves, so it skips the wait.
-        let wait = if self.force_relay.load(Ordering::SeqCst) { Duration::ZERO } else { DIRECT_PATH_TIMEOUT };
-        if !peer.conn.wait_for_direct(wait).await {
+        if self.is_relayed(&peer).await {
             // Still relayed, so the cap applies (PROTOCOL.md §9.6). Metadata
             // only, and before the OFFER, so nothing is hashed or accepted.
             let to_check = paths.clone();
@@ -2502,7 +2645,7 @@ impl Inner {
                 mime: f.meta.mime.clone(),
             })
             .collect();
-        let total = files.iter().map(|f| f.size).sum();
+        let total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
         self.emit(CoreEvent::TransferStarted {
             transfer_id: tid_hex(&st.tid),
             peer_id: st.peer_id.clone(),
@@ -2517,6 +2660,11 @@ impl Inner {
         st: Arc<SendTransfer>,
         peer: Arc<Peer>,
     ) -> Result<(), WoooshError> {
+        if self.is_relayed(&peer).await
+            && st.files.values().any(|f| f.meta.size > RELAY_MAX_FILE_BYTES)
+        {
+            return Err(WoooshError::RelayFileTooLarge);
+        }
         let previous = st.resume_replies.load(Ordering::SeqCst);
         let Some(()) = st
             .wait_for_reply(
@@ -2538,7 +2686,6 @@ impl Inner {
             return Err(WoooshError::Protocol("invalid file in RESUME_A".into()));
         }
         *st.accepted.lock().unwrap() = Some(accepted.clone());
-        st.done.lock().unwrap().clear();
         // Files the receiver already has send no DONE.
         let mut fully_done = Vec::new();
         {
@@ -2552,7 +2699,7 @@ impl Inner {
         {
             let mut done = st.done.lock().unwrap();
             for fid in fully_done {
-                done.insert(fid, (true, None));
+                done.entry(fid).or_insert((true, None));
             }
         }
         self.emit_transfer_started(&st, TransferDirection::Send, &accepted);
@@ -2596,25 +2743,32 @@ impl Inner {
             let small = small.clone();
             let offsets = offsets.clone();
             workers.push(tokio::spawn(async move {
+                let mut shared = None;
                 loop {
-                    let fid = big.lock().unwrap().pop_front();
-                    let Some(fid) = fid else { break };
+                    let big_fid = big.lock().unwrap().pop_front();
+                    let Some(fid) = big_fid.or_else(|| small.lock().unwrap().pop_front()) else { break };
                     let off = offsets.get(&fid).copied().unwrap_or(0);
-                    inner.send_one_file(&st, &peer, fid, off, None).await?;
-                }
-                let has_small = !small.lock().unwrap().is_empty();
-                if has_small {
-                    let mut stream = peer
-                        .conn
-                        .open_uni()
-                        .await
-                        .map_err(|e| WoooshError::Transfer(format!("open_uni: {e}")))?;
-                    loop {
-                        let fid = small.lock().unwrap().pop_front();
-                        let Some(fid) = fid else { break };
-                        let off = offsets.get(&fid).copied().unwrap_or(0);
-                        inner.send_one_file(&st, &peer, fid, off, Some(&mut stream)).await?;
+                    let mut dedicated = None;
+                    let slot = if big_fid.is_some() { &mut dedicated } else { &mut shared };
+                    tokio::select! {
+                        biased;
+                        _ = st.file_cancelled(fid) => {
+                            // FIN preserves earlier pipelined files. A partial frame
+                            // cannot be followed by another header on this stream.
+                            if let Some(mut stream) = slot.take() {
+                                stream.finish();
+                            }
+                            if st.cancelled.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                        result = inner.send_one_file(&st, fid, off, &peer, slot) => result?,
                     }
+                    if let Some(mut stream) = dedicated {
+                        stream.finish();
+                    }
+                }
+                if let Some(mut stream) = shared {
                     stream.finish();
                 }
                 Ok::<(), WoooshError>(())
@@ -2667,8 +2821,8 @@ impl Inner {
                 recent.pop_front();
             }
             let done = st.done.lock().unwrap();
-            let okc = done.values().filter(|(ok, _)| *ok).count() as u32;
-            let fc = done.len() as u32 - okc;
+            let okc = accepted.iter().filter(|fid| done[fid].0).count() as u32;
+            let fc = accepted.len() as u32 - okc;
             self.emit(CoreEvent::TransferDone {
                 transfer_id: tid_hex(&st.tid),
                 ok_files: okc,
@@ -2680,28 +2834,19 @@ impl Inner {
         Ok(())
     }
 
-    /// `shared` is the pipelined slot stream; `None` opens a dedicated one.
     async fn send_one_file(
         self: &Arc<Self>,
         st: &Arc<SendTransfer>,
-        peer: &Arc<Peer>,
         fid: u32,
         off: u64,
-        shared: Option<&mut SendStream>,
+        peer: &Peer,
+        slot: &mut Option<SendStream>,
     ) -> Result<(), WoooshError> {
-        let mut own_stream = None;
-        let stream: &mut SendStream = match shared {
-            Some(s) => s,
-            None => {
-                own_stream = Some(
-                    peer.conn
-                        .open_uni()
-                        .await
-                        .map_err(|e| WoooshError::Transfer(format!("open_uni: {e}")))?,
-                );
-                own_stream.as_mut().unwrap()
-            }
-        };
+        if slot.is_none() {
+            *slot = Some(peer.conn.open_uni().await
+                .map_err(|e| WoooshError::Transfer(format!("open_uni: {e}")))?);
+        }
+        let stream = slot.as_mut().unwrap();
         let (path, size) = {
             let f = st
                 .files
@@ -2757,9 +2902,6 @@ impl Inner {
                     eta_secs: eta,
                 });
             }
-        }
-        if let Some(mut s) = own_stream {
-            s.finish();
         }
         Ok(())
     }

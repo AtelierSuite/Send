@@ -556,6 +556,102 @@ fn cancellation_while_awaiting_decision_ignores_late_reply() {
 }
 
 #[test]
+fn offer_recomputes_total_and_rejects_duplicate_ids() {
+    use wooosh_core::control::FileMeta;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let pid = s.core.pair_with_qr(r.core.begin_pairing_qr().unwrap()).unwrap();
+    let file = |fid, size| FileMeta {
+        fid, name: format!("{fid}.bin"), rel_path: None, size,
+        mime: "application/octet-stream".into(), b3: [0; 32], mtime: 0,
+    };
+    let offer = |id, files| {
+        s.core.debug_send_control(&pid, Msg::Offer {
+            tid: [id; 16], files, total: 1, note: None,
+        }).unwrap();
+    };
+    let next_offer = || wait_for(&r.rx, Duration::from_secs(5), "offer", |e| match e {
+        CoreEvent::IncomingOffer { transfer_id, total_bytes, .. } => {
+            Some((transfer_id.clone(), *total_bytes))
+        }
+        _ => None,
+    });
+    offer(1, vec![file(1, 100), file(2, 200)]);
+    let tid = hex::encode([1; 16]);
+    assert_eq!(next_offer(), (tid.clone(), 300));
+    r.core.respond_to_offer(tid.clone(), vec![1, 2]).unwrap();
+    offer(1, vec![file(3, 500)]);
+    offer(2, vec![file(4, 5), file(4, 6)]);
+    // The next valid offer is a barrier on the ordered control stream.
+    offer(3, vec![file(5, 10)]);
+    assert_eq!(next_offer(), (hex::encode([3; 16]), 10));
+    assert!(r.core.transfer_stats(&hex::encode([2; 16])).is_none());
+    assert_eq!(r.core.transfer_stats(&tid).unwrap().total, 300);
+    r.core.cancel(tid.clone(), Some(1)).unwrap();
+    r.core.cancel(tid.clone(), Some(2)).unwrap();
+    wait_for(&r.rx, Duration::from_secs(5), "original transfer", |e| match e {
+        CoreEvent::TransferDone { transfer_id, failed_files: 2, .. } if transfer_id == &tid => Some(()),
+        _ => None,
+    });
+}
+
+#[test]
+fn cancelling_one_file_preserves_the_rest_of_the_transfer() {
+    for (sender_cancels, active) in [(true, false), (false, false), (true, true), (false, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+        let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+        let pid = s.core.pair_with_qr(r.core.begin_pairing_qr().unwrap()).unwrap();
+        let mut paths = Vec::new();
+        for fid in 1..=8 {
+            let path = tmp.path().join(format!("{fid}.bin"));
+            if active && fid == 1 {
+                std::fs::File::create(&path).unwrap().set_len(64 * MIB).unwrap();
+            } else {
+                std::fs::write(&path, [fid; 1024]).unwrap();
+            }
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let tid = s.core.send(pid, paths).unwrap();
+        let timeout = Duration::from_secs(15);
+        wait_for(&r.rx, timeout, "offer", |e| match e {
+            CoreEvent::IncomingOffer { .. } => Some(()),
+            _ => None,
+        });
+        let initiator = if sender_cancels { &s } else { &r };
+        let accept = || r.core.respond_to_offer(tid.clone(), (1..=8).collect()).unwrap();
+        if active {
+            accept();
+            wait_for(&initiator.rx, timeout, "active file", |e| match e {
+                CoreEvent::Progress { file_id: 1, .. } => Some(()),
+                _ => None,
+            });
+        }
+        initiator.core.cancel(tid.clone(), Some(1)).unwrap();
+        if !active {
+            accept();
+        }
+        for node in [&s, &r] {
+            let counts = wait_for(&node.rx, timeout, "partial completion", |e| match e {
+                CoreEvent::TransferDone { ok_files, failed_files, .. } => Some((*ok_files, *failed_files)),
+                CoreEvent::TransferError { error, .. } => panic!("{error}"),
+                CoreEvent::FileReady { file_id: 1, .. } => panic!("cancelled file published"),
+                _ => None,
+            });
+            assert_eq!(counts, (7, 1));
+        }
+        let dir = r.dir.join("staging").join(&tid);
+        assert!(!dir.join("1.part").exists());
+        assert!(!dir.join("files/1.bin").exists());
+        for fid in 2..=8 {
+            assert_eq!(std::fs::read(dir.join(format!("files/{fid}.bin"))).unwrap(), [fid; 1024]);
+        }
+    }
+}
+
+#[test]
 fn transfer_empty_file_alone_and_with_data() {
     for mixed in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
