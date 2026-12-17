@@ -164,6 +164,8 @@ impl SendTransfer {
     async fn file_cancelled(&self, fid: u32) {
         loop {
             let changed = self.control_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             if self.cancelled.load(Ordering::SeqCst)
                 || self.cancelled_fids.lock().unwrap().contains(&fid)
             {
