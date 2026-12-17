@@ -58,6 +58,7 @@ pub struct EngineConfig {
     pub visibility: Visibility,
 }
 
+#[derive(Clone, Copy)]
 pub struct TransferStats {
     pub is_sender: bool,
     pub bytes_this_attempt: u64,
@@ -111,10 +112,12 @@ impl SendFile {
     }
 }
 
+const RECENT_TRANSFERS: usize = 64;
+
 struct SendTransfer {
     tid: [u8; 16],
     peer_id: String,
-    files: BTreeMap<u32, SendFile>,
+    files: Arc<BTreeMap<u32, SendFile>>,
     total: u64,
     accepted: Mutex<Option<Vec<u32>>>,
     offsets: Mutex<HashMap<u32, u64>>,
@@ -125,10 +128,32 @@ struct SendTransfer {
     bytes_this_attempt: AtomicU64,
     resumed_from: AtomicU64,
     started_at: Mutex<Instant>,
-    done_emitted: AtomicBool,
 }
 
 impl SendTransfer {
+    fn new(
+        tid: [u8; 16],
+        peer_id: String,
+        files: Arc<BTreeMap<u32, SendFile>>,
+        total: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            tid,
+            peer_id,
+            files,
+            total,
+            accepted: Mutex::new(None),
+            offsets: Mutex::new(HashMap::new()),
+            done: Mutex::new(HashMap::new()),
+            control_changed: Notify::new(),
+            resume_replies: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+            bytes_this_attempt: AtomicU64::new(0),
+            resumed_from: AtomicU64::new(0),
+            started_at: Mutex::new(Instant::now()),
+        })
+    }
+
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.control_changed.notify_waiters();
@@ -181,6 +206,7 @@ struct RecvFileState {
     ok: Option<bool>,
     hasher: Option<blake3::Hasher>,
     active: bool,
+    awaiting_empty_header: bool,
 }
 
 struct ActiveReceive<'a> {
@@ -196,6 +222,7 @@ impl Drop for ActiveReceive<'_> {
 }
 
 struct RecvTransfer {
+    replay_only: bool,
     finalize_lock: tokio::sync::Mutex<()>,
     tid: [u8; 16],
     peer_id: String,
@@ -244,6 +271,9 @@ struct Inner {
     qr_waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     sas: Mutex<HashMap<String, SasState>>,
     sends: Mutex<HashMap<[u8; 16], Arc<SendTransfer>>>,
+    // A late resume can follow completion if the shell missed DONE.
+    completed_sends: Mutex<VecDeque<Arc<SendTransfer>>>,
+    completed_recvs: Mutex<VecDeque<([u8; 16], TransferStats)>>,
     recvs: Mutex<HashMap<[u8; 16], Arc<RecvTransfer>>>,
 }
 
@@ -457,6 +487,8 @@ impl Engine {
             qr_waiters: Mutex::new(HashMap::new()),
             sas: Mutex::new(HashMap::new()),
             sends: Mutex::new(HashMap::new()),
+            completed_sends: Mutex::new(VecDeque::new()),
+            completed_recvs: Mutex::new(VecDeque::new()),
             recvs: Mutex::new(HashMap::new()),
         });
         let accept_inner = inner.clone();
@@ -832,10 +864,11 @@ impl Engine {
         let peer_id_owned = peer_id.to_string();
         tokio::spawn(async move {
             if let Err(e) = inner.clone().run_send(tid, peer, files).await {
+                // Preparation failed before there was a transfer to resume.
                 inner.emit(CoreEvent::TransferError {
                     transfer_id: tid_hex(&tid),
                     error: e.to_string(),
-                    resumable: matches!(e, WoooshError::Connect(_) | WoooshError::Io(_)),
+                    resumable: false,
                 });
                 log::warn!("send to {peer_id_owned} failed: {e}");
             }
@@ -845,26 +878,20 @@ impl Engine {
 
     pub async fn resume_transfer(&self, peer_id: &str, tid: [u8; 16]) -> Result<(), WoooshError> {
         let peer = self.inner.get_peer(peer_id)?;
-        let st = self
-            .inner
-            .sends
-            .lock()
-            .unwrap()
-            .get(&tid)
-            .cloned()
-            .ok_or_else(|| WoooshError::UnknownTransfer(tid_hex(&tid)))?;
-        st.cancelled.store(false, Ordering::SeqCst);
-        st.bytes_this_attempt.store(0, Ordering::SeqCst);
-        st.done_emitted.store(false, Ordering::SeqCst);
-        *st.started_at.lock().unwrap() = Instant::now();
+        let mut sends = self.inner.sends.lock().unwrap();
+        let previous = sends.get(&tid).cloned().or_else(|| {
+            let mut recent = self.inner.completed_sends.lock().unwrap();
+            let index = recent.iter().position(|st| st.tid == tid)?;
+            recent.remove(index)
+        }).ok_or_else(|| WoooshError::UnknownTransfer(tid_hex(&tid)))?;
+        // A retry can supersede an attempt still waiting for DONE.
+        previous.cancel();
+        let st = SendTransfer::new(tid, previous.peer_id.clone(), previous.files.clone(), previous.total);
+        sends.insert(tid, st.clone());
         let inner = self.inner.clone();
         tokio::spawn(async move {
-            if let Err(e) = inner.clone().run_resume(st, peer).await {
-                inner.emit(CoreEvent::TransferError {
-                    transfer_id: tid_hex(&tid),
-                    error: e.to_string(),
-                    resumable: true,
-                });
+            if let Err(e) = inner.clone().run_resume(st.clone(), peer).await {
+                inner.send_failed(&st, e);
             }
         });
         Ok(())
@@ -876,10 +903,10 @@ impl Engine {
 
     pub fn cancel(&self, tid: [u8; 16], fid: Option<u32>) -> Result<(), WoooshError> {
         let inner = &self.inner;
-        let peer_id = if let Some(st) = inner.sends.lock().unwrap().get(&tid) {
+        let peer_id = if let Some(st) = inner.sends.lock().unwrap().remove(&tid) {
             st.cancel();
             st.peer_id.clone()
-        } else if let Some(rt) = inner.recvs.lock().unwrap().get(&tid) {
+        } else if let Some(rt) = inner.recvs.lock().unwrap().remove(&tid) {
             rt.cancelled.store(true, Ordering::SeqCst);
             rt.peer_id.clone()
         } else {
@@ -897,7 +924,10 @@ impl Engine {
     }
 
     pub fn transfer_stats(&self, tid: &[u8; 16]) -> Option<TransferStats> {
-        if let Some(st) = self.inner.sends.lock().unwrap().get(tid) {
+        let active = self.inner.sends.lock().unwrap().get(tid).cloned();
+        if let Some(st) = active.or_else(|| {
+            self.inner.completed_sends.lock().unwrap().iter().find(|st| &st.tid == tid).cloned()
+        }) {
             return Some(TransferStats {
                 is_sender: true,
                 bytes_this_attempt: st.bytes_this_attempt.load(Ordering::SeqCst),
@@ -913,7 +943,8 @@ impl Engine {
                 total: rt.total,
             });
         }
-        None
+        self.inner.completed_recvs.lock().unwrap().iter()
+            .find_map(|(id, stats)| (id == tid).then_some(*stats))
     }
 
     /// Tests only: push a raw control message to a connected peer.
@@ -1306,13 +1337,10 @@ impl Inner {
             tokio::spawn(async move {
                 let reason = peer.conn.closed().await;
                 let mut peers = inner.peers.lock().unwrap();
-                if let Some(cur) = peers.get(&peer.device_id) {
-                    if Arc::ptr_eq(cur, &peer) {
-                        peers.remove(&peer.device_id);
-                    }
+                if peers.get(&peer.device_id).is_some_and(|cur| Arc::ptr_eq(cur, &peer)) {
+                    peers.remove(&peer.device_id);
+                    inner.emit(CoreEvent::PeerDisconnected { peer_id: peer.device_id.clone() });
                 }
-                drop(peers);
-                inner.emit(CoreEvent::PeerDisconnected { peer_id: peer.device_id.clone() });
                 log::debug!("peer {} disconnected: {reason}", peer.device_id);
             });
         }
@@ -1509,25 +1537,8 @@ impl Inner {
                 let st = self.sends.lock().unwrap().get(&tid).cloned();
                 match st {
                     Some(st) if st.peer_id == peer.device_id => {
-                        let (all_done, ok_count, fail_count) = {
-                            let mut done = st.done.lock().unwrap();
-                            done.insert(fid, (ok, err));
-                            let accepted = st.accepted.lock().unwrap();
-                            let acc = accepted.as_ref().cloned().unwrap_or_default();
-                            let all = acc.iter().all(|f| done.contains_key(f));
-                            let okc = done.values().filter(|(o, _)| *o).count() as u32;
-                            let fc = done.values().filter(|(o, _)| !*o).count() as u32;
-                            (all, okc, fc)
-                        };
-                        if all_done && !st.done_emitted.swap(true, Ordering::SeqCst) {
-                            self.emit(CoreEvent::TransferDone {
-                                transfer_id: tid_hex(&tid),
-                                ok_files: ok_count,
-                                failed_files: fail_count,
-                                bytes_transferred: st.bytes_this_attempt.load(Ordering::SeqCst),
-                                duration_ms: elapsed_ms(&st.started_at),
-                            });
-                        }
+                        st.done.lock().unwrap().insert(fid, (ok, err));
+                        st.control_changed.notify_waiters();
                     }
                     _ => {
                         if !trusted {
@@ -1537,35 +1548,23 @@ impl Inner {
                 }
             }
             Msg::Cancel { tid, fid: _ } => {
-                let known_send = self
-                    .sends
-                    .lock()
-                    .unwrap()
-                    .get(&tid)
-                    .map(|st| {
-                        if st.peer_id == peer.device_id {
-                            st.cancel();
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                let known_recv = self
-                    .recvs
-                    .lock()
-                    .unwrap()
-                    .get(&tid)
-                    .map(|rt| {
-                        if rt.peer_id == peer.device_id {
-                            rt.cancelled.store(true, Ordering::SeqCst);
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if known_send || known_recv {
+                let send = {
+                    let mut map = self.sends.lock().unwrap();
+                    map.get(&tid).is_some_and(|st| st.peer_id == peer.device_id)
+                        .then(|| map.remove(&tid).unwrap())
+                };
+                let recv = {
+                    let mut map = self.recvs.lock().unwrap();
+                    map.get(&tid).is_some_and(|rt| rt.peer_id == peer.device_id)
+                        .then(|| map.remove(&tid).unwrap())
+                };
+                if let Some(st) = &send {
+                    st.cancel();
+                }
+                if let Some(rt) = &recv {
+                    rt.cancelled.store(true, Ordering::SeqCst);
+                }
+                if send.is_some() || recv.is_some() {
                     self.emit(CoreEvent::TransferError {
                         transfer_id: tid_hex(&tid),
                         error: "cancelled by peer".into(),
@@ -1715,10 +1714,12 @@ impl Inner {
                     ok: None,
                     hasher: None,
                     active: false,
+                    awaiting_empty_header: false,
                 },
             );
         }
         let rt = Arc::new(RecvTransfer {
+            replay_only: false,
             tid,
             finalize_lock: tokio::sync::Mutex::new(()),
             peer_id: peer.device_id.clone(),
@@ -1829,6 +1830,9 @@ impl Inner {
                 total_bytes: total,
             });
         }
+        if valid.is_empty() {
+            self.remove_recv(&rt);
+        }
         peer.send_msg(Msg::Decision { tid, accept: valid });
         for (fid, err) in rt.invalid.lock().unwrap().drain(..) {
             peer.send_msg(Msg::Done { tid, fid, ok: false, err: Some(err) });
@@ -1841,7 +1845,7 @@ impl Inner {
         peer: &Arc<Peer>,
         tid: [u8; 16],
     ) -> Result<(), WoooshError> {
-        // Not in memory means the receiver restarted: reload from the ledger.
+        // A restart or completed transfer leaves only the ledger.
         let rt = {
             let existing = self.recvs.lock().unwrap().get(&tid).cloned();
             match existing {
@@ -1893,10 +1897,12 @@ impl Inner {
                                 ok: if lf.done { Some(true) } else { None },
                                 hasher: None,
                                 active: false,
+                                awaiting_empty_header: false,
                             },
                         );
                     }
                     let rt = Arc::new(RecvTransfer {
+                        replay_only: states.values().all(|file| file.done),
                         tid,
                         finalize_lock: tokio::sync::Mutex::new(()),
                         peer_id: peer.device_id.clone(),
@@ -1976,6 +1982,14 @@ impl Inner {
                 });
             }
         }
+        // Offset zero makes completed empty files indistinguishable from
+        // unfinished ones. Keep the receive alive for their repeated headers.
+        for file in rt.files.lock().unwrap().values_mut() {
+            file.awaiting_empty_header = file.done && file.meta.size == 0;
+        }
+        if rt.replay_only {
+            self.maybe_recv_complete(&rt);
+        }
         peer.send_msg(Msg::ResumeA { tid, have });
         Ok(())
     }
@@ -2037,10 +2051,14 @@ impl Inner {
             }
             let result = self.receive_one_file(&peer, &rt, &header, &mut stream).await;
             if let Err(e @ WoooshError::Io(_)) = &result {
+                let resumable = peer.trusted.load(Ordering::SeqCst);
+                if rt.cancelled.load(Ordering::SeqCst) || (!resumable && !self.remove_recv(&rt)) {
+                    return Ok(());
+                }
                 self.emit(CoreEvent::TransferError {
                     transfer_id: tid_hex(&rt.tid),
                     error: e.to_string(),
-                    resumable: peer.trusted.load(Ordering::SeqCst),
+                    resumable,
                 });
             }
             result?;
@@ -2066,6 +2084,9 @@ impl Inner {
             // A resumed empty file repeats only its header. Acknowledge it without
             // recreating a file the shell may already have moved out of staging.
             if st.done && st.ok == Some(true) && st.meta.size == 0 && header.off == 0 {
+                st.awaiting_empty_header = false;
+                drop(files);
+                self.maybe_recv_complete(rt);
                 peer.send_msg(Msg::Done { tid: rt.tid, fid, ok: true, err: None });
                 return Ok(());
             }
@@ -2277,17 +2298,39 @@ impl Inner {
         Ok(dest)
     }
 
+    fn remove_recv(&self, rt: &Arc<RecvTransfer>) -> bool {
+        let mut recvs = self.recvs.lock().unwrap();
+        if !recvs.get(&rt.tid).is_some_and(|cur| Arc::ptr_eq(cur, rt)) {
+            return false;
+        }
+        recvs.remove(&rt.tid);
+        true
+    }
+
     fn maybe_recv_complete(&self, rt: &Arc<RecvTransfer>) {
         let (all_done, okc, fc) = {
             let files = rt.files.lock().unwrap();
             let acc = rt.accepted.lock().unwrap();
             let Some(acc) = acc.as_ref() else { return };
-            let all = acc.iter().all(|f| files.get(f).map(|s| s.done).unwrap_or(true));
+            let all = acc.iter().all(|f| {
+                files.get(f).is_none_or(|s| s.done && !s.awaiting_empty_header)
+            });
             let okc = files.values().filter(|s| s.ok == Some(true)).count() as u32;
             let fc = files.values().filter(|s| s.ok == Some(false)).count() as u32;
             (all, okc, fc)
         };
-        if all_done {
+        if all_done && self.remove_recv(rt) && !rt.replay_only {
+            let mut recent = self.completed_recvs.lock().unwrap();
+            recent.retain(|(id, _)| id != &rt.tid);
+            recent.push_back((rt.tid, TransferStats {
+                is_sender: false,
+                bytes_this_attempt: rt.bytes_this_attempt.load(Ordering::SeqCst),
+                resumed_from: 0,
+                total: rt.total,
+            }));
+            if recent.len() > RECENT_TRANSFERS {
+                recent.pop_front();
+            }
             self.emit(CoreEvent::TransferDone {
                 transfer_id: tid_hex(&rt.tid),
                 ok_files: okc,
@@ -2371,28 +2414,46 @@ impl Inner {
             files.insert(fid, SendFile { path: path.clone(), meta });
         }
 
-        let st = Arc::new(SendTransfer {
-            tid,
-            peer_id: peer.device_id.clone(),
-            files,
-            total,
-            accepted: Mutex::new(None),
-            offsets: Mutex::new(HashMap::new()),
-            done: Mutex::new(HashMap::new()),
-            control_changed: Notify::new(),
-            resume_replies: AtomicU64::new(0),
-            cancelled: AtomicBool::new(false),
-            bytes_this_attempt: AtomicU64::new(0),
-            resumed_from: AtomicU64::new(0),
-            started_at: Mutex::new(Instant::now()),
-            done_emitted: AtomicBool::new(false),
-        });
+        let st = SendTransfer::new(tid, peer.device_id.clone(), Arc::new(files), total);
         self.sends.lock().unwrap().insert(tid, st.clone());
 
+        if let Err(e) = self.offer_and_stream(&st, &peer, metas).await {
+            self.send_failed(&st, e);
+        }
+        Ok(())
+    }
+
+    fn send_failed(&self, st: &Arc<SendTransfer>, error: WoooshError) {
+        let mut sends = self.sends.lock().unwrap();
+        if !sends.get(&st.tid).is_some_and(|cur| Arc::ptr_eq(cur, st)) {
+            return;
+        }
+        let resumable = matches!(
+            error,
+            WoooshError::Connect(_) | WoooshError::Io(_) | WoooshError::Transfer(_)
+        );
+        if !resumable {
+            sends.remove(&st.tid);
+        }
+        self.emit(CoreEvent::TransferError {
+            transfer_id: tid_hex(&st.tid),
+            error: error.to_string(),
+            resumable,
+        });
+    }
+
+    async fn offer_and_stream(
+        self: &Arc<Self>,
+        st: &Arc<SendTransfer>,
+        peer: &Arc<Peer>,
+        metas: Vec<FileMeta>,
+    ) -> Result<(), WoooshError> {
+        let tid = st.tid;
+        let total = st.total;
         // Sender must not open file streams before DECISION (PROTOCOL.md §5).
         let Some(accepted) = st
             .wait_for_reply(
-                &peer,
+                peer,
                 Msg::Offer { tid, files: metas, total, note: None },
                 DECISION_TIMEOUT,
                 "DECISION",
@@ -2403,6 +2464,11 @@ impl Inner {
             return Ok(());
         };
         if accepted.is_empty() {
+            let mut sends = self.sends.lock().unwrap();
+            if !sends.get(&tid).is_some_and(|cur| Arc::ptr_eq(cur, st)) {
+                return Ok(());
+            }
+            sends.remove(&tid);
             self.emit(CoreEvent::TransferError {
                 transfer_id: tid_hex(&tid),
                 error: "declined by receiver".into(),
@@ -2410,9 +2476,13 @@ impl Inner {
             });
             return Ok(());
         }
+        let mut seen = HashSet::new();
+        if accepted.iter().any(|fid| !st.files.contains_key(fid) || !seen.insert(*fid)) {
+            return Err(WoooshError::Protocol("invalid file in DECISION".into()));
+        }
         *st.started_at.lock().unwrap() = Instant::now();
-        self.emit_transfer_started(&st, TransferDirection::Send, &accepted);
-        self.stream_files(&st, &peer, &accepted).await
+        self.emit_transfer_started(st, TransferDirection::Send, &accepted);
+        self.stream_files(st, peer, &accepted).await
     }
 
     fn emit_transfer_started(
@@ -2463,6 +2533,9 @@ impl Inner {
         let accepted: Vec<u32> = st.offsets.lock().unwrap().keys().copied().collect();
         if accepted.is_empty() {
             return Err(WoooshError::Transfer("peer has nothing to resume".into()));
+        }
+        if accepted.iter().any(|fid| !st.files.contains_key(fid)) {
+            return Err(WoooshError::Protocol("invalid file in RESUME_A".into()));
         }
         *st.accepted.lock().unwrap() = Some(accepted.clone());
         st.done.lock().unwrap().clear();
@@ -2559,26 +2632,43 @@ impl Inner {
             if st.cancelled.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            self.emit(CoreEvent::TransferError {
-                transfer_id: tid_hex(&st.tid),
-                error: e.to_string(),
-                resumable: true,
-            });
             return Err(e);
         }
-        // A pure catch-up resume sends no bytes, so no DONE arrives.
-        let all_done = {
-            let done = st.done.lock().unwrap();
-            accepted.iter().all(|f| done.contains_key(f))
-        };
-        if all_done && !st.done_emitted.swap(true, Ordering::SeqCst) {
-            let (okc, fc) = {
+        // Finishing the streams only queues bytes. The receiver still has to
+        // verify and finalize each file, unless RESUME_A covered it already.
+        let mut closed = None;
+        loop {
+            let changed = st.control_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if st.cancelled.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            {
                 let done = st.done.lock().unwrap();
-                (
-                    done.values().filter(|(o, _)| *o).count() as u32,
-                    done.values().filter(|(o, _)| !*o).count() as u32,
-                )
-            };
+                if done.len() >= accepted.len() && accepted.iter().all(|fid| done.contains_key(fid)) {
+                    break;
+                }
+            }
+            if let Some(reason) = closed {
+                return Err(WoooshError::Connect(reason));
+            }
+            tokio::select! {
+                _ = changed => {}
+                reason = peer.conn.closed() => closed = Some(reason.to_string()),
+            }
+        }
+        let mut sends = self.sends.lock().unwrap();
+        if sends.get(&st.tid).is_some_and(|cur| Arc::ptr_eq(cur, st)) {
+            sends.remove(&st.tid);
+            let mut recent = self.completed_sends.lock().unwrap();
+            recent.push_back(st.clone());
+            if recent.len() > RECENT_TRANSFERS {
+                recent.pop_front();
+            }
+            let done = st.done.lock().unwrap();
+            let okc = done.values().filter(|(ok, _)| *ok).count() as u32;
+            let fc = done.len() as u32 - okc;
             self.emit(CoreEvent::TransferDone {
                 transfer_id: tid_hex(&st.tid),
                 ok_files: okc,

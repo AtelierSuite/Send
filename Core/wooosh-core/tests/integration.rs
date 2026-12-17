@@ -436,6 +436,74 @@ fn sender_error(sender: &Node, tid: &str) -> (String, bool) {
 }
 
 #[test]
+fn replacing_a_connection_ignores_the_old_disconnect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let receiver = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let old = Node::start(tmp.path(), "old", Visibility::Everyone);
+    let new_dir = tmp.path().join("new");
+    std::fs::create_dir(&new_dir).unwrap();
+    std::fs::copy(old.dir.join("id.key"), new_dir.join("id.key")).unwrap();
+    let new = Node::start(tmp.path(), "new", Visibility::Everyone);
+    let pid = old.core.device_id().unwrap();
+    for node in [&old, &new] {
+        node.core.connect_peer(receiver.addr(), None).unwrap();
+        wait_for(&receiver.rx, Duration::from_secs(5), "connection", |event| match event {
+            CoreEvent::PeerConnected { peer_id, .. } if peer_id == &pid => Some(()),
+            _ => None,
+        });
+    }
+    old.core.debug_send_control(&receiver.core.device_id().unwrap(), Msg::ResumeQ { tid: [9; 16] }).unwrap();
+    wait_for(&old.rx, Duration::from_secs(5), "old disconnect", |event| match event {
+        CoreEvent::PeerDisconnected { .. } => Some(()),
+        _ => None,
+    });
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while let Ok(event) = receiver.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        assert!(!matches!(event, CoreEvent::PeerDisconnected { peer_id } if peer_id == pid));
+    }
+    assert!(receiver.core.peer_connected(&pid));
+}
+
+#[test]
+fn declined_transfer_is_evicted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sender, receiver, pid, tid) = pending_offer(tmp.path());
+    receiver.core.respond_to_offer(tid.clone(), vec![]).unwrap();
+    assert_eq!(sender_error(&sender, &tid), ("declined by receiver".into(), false));
+    assert!(receiver.core.transfer_stats(&tid).is_none());
+    assert!(sender.core.transfer_stats(&tid).is_none());
+    assert!(matches!(sender.core.resume_transfer(pid, tid), Err(WoooshError::UnknownTransfer(_))));
+}
+
+#[test]
+fn stream_failure_and_disconnect_before_done_each_emit_one_resumable_error() {
+    for fail_send in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (sender, receiver, pid, tid) = pending_offer(tmp.path());
+        if fail_send {
+            std::fs::remove_file(tmp.path().join("pending.txt")).unwrap();
+        } else {
+            // Block finalization so all bytes arrive but DONE cannot be sent.
+            let dir = receiver.staging().join(&tid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("files"), b"blocked").unwrap();
+        }
+        receiver.core.respond_to_offer(tid.clone(), vec![1]).unwrap();
+        if !fail_send {
+            assert!(sender_error(&receiver, &tid).0.starts_with("i/o error"));
+            assert_eq!(sender.core.transfer_stats(&tid).unwrap().bytes_this_attempt, 7);
+            sender.core.debug_send_control(&pid, Msg::ResumeQ { tid: [9; 16] }).unwrap();
+        }
+        assert!(sender_error(&sender, &tid).1);
+        assert!(sender.core.transfer_stats(&tid).is_some());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while let Ok(event) = sender.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            assert!(!matches!(event, CoreEvent::TransferError { .. } | CoreEvent::TransferDone { .. }));
+        }
+    }
+}
+
+#[test]
 fn disconnect_while_awaiting_decision_fails_promptly() {
     let tmp = tempfile::tempdir().unwrap();
     let (sender, _receiver, pid, tid) = pending_offer(tmp.path());
@@ -448,8 +516,9 @@ fn disconnect_while_awaiting_decision_fails_promptly() {
 fn disconnect_while_awaiting_resume_answer_fails_promptly() {
     let tmp = tempfile::tempdir().unwrap();
     let (sender, receiver, pid, tid) = pending_offer(tmp.path());
-    receiver.core.respond_to_offer(tid.clone(), vec![]).unwrap();
-    assert_eq!(sender_error(&sender, &tid).0, "declined by receiver");
+    sender.core.debug_send_control(&pid, Msg::ResumeQ { tid: [9; 16] }).unwrap();
+    assert!(sender_error(&sender, &tid).1);
+    let pid = sender.core.connect_peer(receiver.addr(), None).unwrap();
     // An unpaired receiver closes the connection on RESUME_Q without replying.
     sender.core.resume_transfer(pid, tid.clone()).unwrap();
     assert!(sender_error(&sender, &tid).1);
@@ -466,7 +535,13 @@ fn cancellation_while_awaiting_decision_ignores_late_reply() {
         assert_eq!(sender_error(&sender, &tid), (expected.into(), false));
 
         // A late decline would produce a second error if the sender kept waiting.
-        receiver.core.respond_to_offer(tid.clone(), vec![]).unwrap();
+        assert!(!sender_error(&receiver, &tid).1);
+        assert!(sender.core.transfer_stats(&tid).is_none());
+        assert!(receiver.core.transfer_stats(&tid).is_none());
+        receiver.core.debug_send_control(&sender.core.device_id().unwrap(), Msg::Decision {
+            tid: wooosh_core::engine::parse_tid(&tid).unwrap(),
+            accept: vec![],
+        }).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         while let Ok(event) = sender.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             match event {
@@ -528,6 +603,8 @@ fn transfer_empty_file_alone_and_with_data() {
         };
         let total = files.iter().map(|(_, contents)| contents.len() as u64).sum();
         check_done(&r, total);
+        assert_eq!(r.core.transfer_stats(&tid).unwrap().bytes_this_attempt, total);
+        assert!(matches!(r.core.cancel(tid.clone(), None), Err(WoooshError::UnknownTransfer(_))));
         check_done(&s, total);
         for (name, contents) in &files {
             let path = r.staging().join(&tid).join("files").join(name);
@@ -539,6 +616,8 @@ fn transfer_empty_file_alone_and_with_data() {
         // A lost DONE can cause a resume after the shell has routed the files.
         s.core.resume_transfer(pid, tid.clone()).unwrap();
         check_done(&s, 0);
+        assert_eq!(r.core.transfer_stats(&tid).unwrap().bytes_this_attempt, total);
+        assert!(matches!(r.core.cancel(tid.clone(), None), Err(WoooshError::UnknownTransfer(_))));
         assert_eq!(std::fs::read_dir(r.staging().join(&tid).join("files")).unwrap().count(), 0);
     }
 }
