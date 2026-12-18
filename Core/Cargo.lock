@@ -2149,6 +2149,7 @@ dependencies = [
  "rand 0.8.7",
  "rcgen",
  "ring",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -2160,6 +2161,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "uniffi",
+ "windows-sys 0.61.2",
  "x509-parser",
 ]
 

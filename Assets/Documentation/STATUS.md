@@ -6,7 +6,7 @@ Last updated: 2026-10-05. Specs: [DESIGN.md](DESIGN.md), [PROTOCOL.md](PROTOCOL.
 
 | Component | Builds | Runtime verified | Notes |
 |---|---|---|---|
-| `Core/` (Rust) | ✅ | ✅ 37/37 unit, 22/22 integration (+1 `#[ignore]`d, passing against the Worker under `cf dev`) | QUIC + pairing + transfers + resume; internet path through Send Rendezvous with in-house hole punching and a capped relay (PROTOCOL.md §9). iroh removed |
+| `Core/` (Rust) | ✅ | ✅ 44/44 unit, 37/37 integration (+1 `#[ignore]`d, passing against the Worker under `cf dev`) | QUIC + pairing + transfers + resume; internet path through Send Rendezvous with in-house hole punching and a capped relay (PROTOCOL.md §9). iroh removed |
 | `Apple/` macOS | ✅ | ✅ transfers to iOS and to Android, both directions with the CLI | unsandboxed run only; internet transfer never run across networks |
 | `Apple/` iOS | ✅ | ✅ on device: transfers, Photos routing, camera QR scanning; launches clean in the iOS 26.5 Simulator and discovers a real peer | share extension with a real App Group unverified; internet transfer never run across networks |
 | `Android/` | ✅ | ✅ physical Pixel 7a: discovery, send and receive, pairing, revoke, KEY_CHANGED, QR scanning | internet transfer never run at all, on any network |

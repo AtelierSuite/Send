@@ -268,7 +268,7 @@ Notes on the iOS path, because it has sharp edges:
 
 - **No second Live Activity.** The system already draws one for the continued-processing task and Send cannot restyle it. Shipping an ActivityKit activity alongside would put two progress bars for one transfer on the same Lock Screen, so Send ships none.
 - **One task for the whole receive session**, not one per transfer or per file. Apple's guidance is explicit that many small tasks is the wrong shape, and the scheduler caps how many run at once.
-- **Progress must keep moving, but not too fast.** A task that looks stalled is force-expired; a task updated dozens of times a second is expired for lock traffic. The core emits `Progress` every 8 MiB per file, which on a fast LAN is well past that, so the shell coalesces to 4/s.
+- **Progress must keep moving, but not too fast.** A task that looks stalled is force-expired; a task updated dozens of times a second is expired for lock traffic. The core emits `Progress` per file at the first chunk boundary after 8 MiB or 200 ms, whichever comes first, and at file completion. The shell coalesces updates to 4/s.
 - **Expiration and the user pressing Stop are indistinguishable** through this API — both just call `expirationHandler`. Send treats it as "stop" only when backgrounded, where the transfer could not have continued anyway; on screen it keeps going, having lost nothing but the assertion.
 - **Submission requires the foreground**, so a transfer that somehow begins while backgrounded simply runs without an assertion.
 - Runtime is not guaranteed or unbounded, and the Simulator does not support it at all. Receiving still works best with Send open, and the UI says so.

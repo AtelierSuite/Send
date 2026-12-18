@@ -412,6 +412,487 @@ fn pair_via_sas_and_mitm_codes_differ() {
     assert!(ok);
 }
 
+fn pending_offer(base: &Path) -> (Node, Node, String, String) {
+    let receiver = Node::start(base, "receiver", Visibility::Everyone);
+    let sender = Node::start(base, "sender", Visibility::Everyone);
+    let path = base.join("pending.txt");
+    std::fs::write(&path, "pending").unwrap();
+    let pid = sender.core.connect_peer(receiver.addr(), None).unwrap();
+    let tid = sender.core.send(pid.clone(), vec![path.to_string_lossy().into_owned()]).unwrap();
+    wait_for(&receiver.rx, Duration::from_secs(10), "offer", |e| match e {
+        CoreEvent::IncomingOffer { transfer_id, .. } if transfer_id == &tid => Some(()),
+        _ => None,
+    });
+    (sender, receiver, pid, tid)
+}
+
+fn sender_error(sender: &Node, tid: &str) -> (String, bool) {
+    wait_for(&sender.rx, Duration::from_secs(5), "sender error", |e| match e {
+        CoreEvent::TransferError { transfer_id, error, resumable } if transfer_id == tid => {
+            Some((error.clone(), *resumable))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn replacing_a_connection_ignores_the_old_disconnect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let receiver = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let old = Node::start(tmp.path(), "old", Visibility::Everyone);
+    let new_dir = tmp.path().join("new");
+    std::fs::create_dir(&new_dir).unwrap();
+    std::fs::copy(old.dir.join("id.key"), new_dir.join("id.key")).unwrap();
+    let new = Node::start(tmp.path(), "new", Visibility::Everyone);
+    let pid = old.core.device_id().unwrap();
+    for node in [&old, &new] {
+        node.core.connect_peer(receiver.addr(), None).unwrap();
+        wait_for(&receiver.rx, Duration::from_secs(5), "connection", |event| match event {
+            CoreEvent::PeerConnected { peer_id, .. } if peer_id == &pid => Some(()),
+            _ => None,
+        });
+    }
+    old.core.debug_send_control(&receiver.core.device_id().unwrap(), Msg::ResumeQ { tid: [9; 16] }).unwrap();
+    wait_for(&old.rx, Duration::from_secs(5), "old disconnect", |event| match event {
+        CoreEvent::PeerDisconnected { .. } => Some(()),
+        _ => None,
+    });
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while let Ok(event) = receiver.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        assert!(!matches!(event, CoreEvent::PeerDisconnected { peer_id } if peer_id == pid));
+    }
+    assert!(receiver.core.peer_connected(&pid));
+}
+
+#[test]
+fn fourth_unpaired_offer_is_declined_but_paired_offers_still_arrive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let receiver = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let sender = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let pid = sender.core.connect_peer(receiver.addr(), None).unwrap();
+    let path = tmp.path().join("offer.txt");
+    std::fs::write(&path, "offer").unwrap();
+    let send = |node: &Node| {
+        node.core.send(pid.clone(), vec![path.to_string_lossy().into_owned()]).unwrap()
+    };
+    let prompt = |node: &Node, trusted| {
+        let tid = send(node);
+        let offer = wait_for(&receiver.rx, Duration::from_secs(5), "offer", |e| match e {
+            CoreEvent::IncomingOffer { transfer_id, trusted, .. } => Some((transfer_id.clone(), *trusted)),
+            _ => None,
+        });
+        assert_eq!(offer, (tid.clone(), trusted));
+        receiver.core.respond_to_offer(tid.clone(), vec![]).unwrap();
+        assert_eq!(sender_error(node, &tid), ("declined by receiver".into(), false));
+    };
+    for _ in 0..3 {
+        prompt(&sender, false);
+    }
+    let fourth = send(&sender);
+    assert_eq!(sender_error(&sender, &fourth), ("declined by receiver".into(), false));
+    assert!(matches!(
+        receiver.core.respond_to_offer(fourth, vec![]),
+        Err(WoooshError::UnknownTransfer(_))
+    ));
+
+    // The next prompt also acts as a barrier for any unexpected fourth event.
+    let paired = Node::start(tmp.path(), "paired", Visibility::Everyone);
+    assert_eq!(paired.core.pair_with_qr(receiver.core.begin_pairing_qr().unwrap()).unwrap(), pid);
+    for _ in 0..4 {
+        prompt(&paired, true);
+    }
+}
+
+#[test]
+fn declined_transfer_is_evicted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sender, receiver, pid, tid) = pending_offer(tmp.path());
+    receiver.core.respond_to_offer(tid.clone(), vec![]).unwrap();
+    assert_eq!(sender_error(&sender, &tid), ("declined by receiver".into(), false));
+    assert!(receiver.core.transfer_stats(&tid).is_none());
+    assert!(sender.core.transfer_stats(&tid).is_none());
+    assert!(matches!(sender.core.resume_transfer(pid, tid), Err(WoooshError::UnknownTransfer(_))));
+}
+
+#[test]
+fn stream_failure_and_disconnect_before_done_each_emit_one_resumable_error() {
+    for fail_send in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (sender, receiver, pid, tid) = pending_offer(tmp.path());
+        if fail_send {
+            std::fs::remove_file(tmp.path().join("pending.txt")).unwrap();
+        } else {
+            // Block finalization so all bytes arrive but DONE cannot be sent.
+            let dir = receiver.staging().join(&tid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("files"), b"blocked").unwrap();
+        }
+        receiver.core.respond_to_offer(tid.clone(), vec![1]).unwrap();
+        if !fail_send {
+            assert!(sender_error(&receiver, &tid).0.starts_with("i/o error"));
+            assert_eq!(sender.core.transfer_stats(&tid).unwrap().bytes_this_attempt, 7);
+            sender.core.debug_send_control(&pid, Msg::ResumeQ { tid: [9; 16] }).unwrap();
+        }
+        assert!(sender_error(&sender, &tid).1);
+        assert!(sender.core.transfer_stats(&tid).is_some());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while let Ok(event) = sender.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            assert!(!matches!(event, CoreEvent::TransferError { .. } | CoreEvent::TransferDone { .. }));
+        }
+    }
+}
+
+#[test]
+fn disconnect_while_awaiting_decision_fails_promptly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sender, _receiver, pid, tid) = pending_offer(tmp.path());
+    // Trigger an explicit peer close while its QUIC runtime is still alive.
+    sender.core.debug_send_control(&pid, Msg::ResumeQ { tid: [9; 16] }).unwrap();
+    assert!(sender_error(&sender, &tid).1);
+}
+
+#[test]
+fn disconnect_while_awaiting_resume_answer_fails_promptly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sender, receiver, pid, tid) = pending_offer(tmp.path());
+    sender.core.debug_send_control(&pid, Msg::ResumeQ { tid: [9; 16] }).unwrap();
+    assert!(sender_error(&sender, &tid).1);
+    let pid = sender.core.connect_peer(receiver.addr(), None).unwrap();
+    // An unpaired receiver closes the connection on RESUME_Q without replying.
+    sender.core.resume_transfer(pid, tid.clone()).unwrap();
+    assert!(sender_error(&sender, &tid).1);
+}
+
+#[test]
+fn cancellation_while_awaiting_decision_ignores_late_reply() {
+    for local in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (sender, receiver, _, tid) = pending_offer(tmp.path());
+        let initiator = if local { &sender } else { &receiver };
+        initiator.core.cancel(tid.clone(), None).unwrap();
+        let expected = if local { "cancelled" } else { "cancelled by peer" };
+        assert_eq!(sender_error(&sender, &tid), (expected.into(), false));
+
+        // A late decline would produce a second error if the sender kept waiting.
+        assert!(!sender_error(&receiver, &tid).1);
+        assert!(sender.core.transfer_stats(&tid).is_none());
+        assert!(receiver.core.transfer_stats(&tid).is_none());
+        receiver.core.debug_send_control(&sender.core.device_id().unwrap(), Msg::Decision {
+            tid: wooosh_core::engine::parse_tid(&tid).unwrap(),
+            accept: vec![],
+        }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while let Ok(event) = sender.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            match event {
+                CoreEvent::TransferError { transfer_id, .. }
+                | CoreEvent::TransferStarted { transfer_id, .. } if transfer_id == tid => {
+                    panic!("sender processed a late decision after cancellation");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn offer_recomputes_total_and_rejects_duplicate_ids() {
+    use wooosh_core::control::FileMeta;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let pid = s.core.pair_with_qr(r.core.begin_pairing_qr().unwrap()).unwrap();
+    let file = |fid, size| FileMeta {
+        fid, name: format!("{fid}.bin"), rel_path: None, size,
+        mime: "application/octet-stream".into(), b3: [0; 32], mtime: 0,
+    };
+    let offer = |id, files| {
+        s.core.debug_send_control(&pid, Msg::Offer {
+            tid: [id; 16], files, total: 1, note: None,
+        }).unwrap();
+    };
+    let next_offer = || wait_for(&r.rx, Duration::from_secs(5), "offer", |e| match e {
+        CoreEvent::IncomingOffer { transfer_id, total_bytes, .. } => {
+            Some((transfer_id.clone(), *total_bytes))
+        }
+        _ => None,
+    });
+    offer(4, vec![file(1, 1), file(2, u64::MAX)]);
+    let (oversized, _) = next_offer();
+    assert!(matches!(
+        r.core.respond_to_offer(oversized.clone(), vec![1, 2]),
+        Err(WoooshError::Io(message)) if message.contains("insufficient staging space")
+    ));
+    assert!(!r.staging().join(&oversized).exists());
+    r.core.respond_to_offer(oversized, vec![1]).unwrap();
+
+    offer(1, vec![file(1, 100), file(2, 200)]);
+    let tid = hex::encode([1; 16]);
+    assert_eq!(next_offer(), (tid.clone(), 300));
+    r.core.respond_to_offer(tid.clone(), vec![1, 2]).unwrap();
+    offer(1, vec![file(3, 500)]);
+    offer(2, vec![file(4, 5), file(4, 6)]);
+    // The next valid offer is a barrier on the ordered control stream.
+    offer(3, vec![file(5, 10)]);
+    assert_eq!(next_offer(), (hex::encode([3; 16]), 10));
+    assert!(r.core.transfer_stats(&hex::encode([2; 16])).is_none());
+    assert_eq!(r.core.transfer_stats(&tid).unwrap().total, 300);
+    r.core.cancel(tid.clone(), Some(1)).unwrap();
+    r.core.cancel(tid.clone(), Some(2)).unwrap();
+    wait_for(&r.rx, Duration::from_secs(5), "original transfer", |e| match e {
+        CoreEvent::TransferDone { transfer_id, failed_files: 2, .. } if transfer_id == &tid => Some(()),
+        _ => None,
+    });
+}
+
+#[test]
+fn cancelling_one_file_preserves_the_rest_of_the_transfer() {
+    for (sender_cancels, active) in [(true, false), (false, false), (true, true), (false, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+        let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+        let pid = s.core.pair_with_qr(r.core.begin_pairing_qr().unwrap()).unwrap();
+        let mut paths = Vec::new();
+        for fid in 1..=8 {
+            let path = tmp.path().join(format!("{fid}.bin"));
+            if active && fid == 1 {
+                std::fs::File::create(&path).unwrap().set_len(64 * MIB).unwrap();
+            } else {
+                std::fs::write(&path, [fid; 1024]).unwrap();
+            }
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let tid = s.core.send(pid, paths).unwrap();
+        let timeout = Duration::from_secs(15);
+        wait_for(&r.rx, timeout, "offer", |e| match e {
+            CoreEvent::IncomingOffer { .. } => Some(()),
+            _ => None,
+        });
+        let initiator = if sender_cancels { &s } else { &r };
+        let accept = || r.core.respond_to_offer(tid.clone(), (1..=8).collect()).unwrap();
+        if active {
+            accept();
+            wait_for(&initiator.rx, timeout, "active file", |e| match e {
+                CoreEvent::Progress { file_id: 1, .. } => Some(()),
+                _ => None,
+            });
+        }
+        initiator.core.cancel(tid.clone(), Some(1)).unwrap();
+        if !active {
+            accept();
+        }
+        for node in [&s, &r] {
+            let counts = wait_for(&node.rx, timeout, "partial completion", |e| match e {
+                CoreEvent::TransferDone { ok_files, failed_files, .. } => Some((*ok_files, *failed_files)),
+                CoreEvent::TransferError { error, .. } => panic!("{error}"),
+                CoreEvent::FileReady { file_id: 1, .. } => panic!("cancelled file published"),
+                _ => None,
+            });
+            assert_eq!(counts, (7, 1));
+        }
+        let dir = r.dir.join("staging").join(&tid);
+        assert!(!dir.join("1.part").exists());
+        assert!(!dir.join("files/1.bin").exists());
+        for fid in 2..=8 {
+            assert_eq!(std::fs::read(dir.join(format!("files/{fid}.bin"))).unwrap(), [fid; 1024]);
+        }
+    }
+}
+
+#[test]
+fn transfer_empty_file_alone_and_with_data() {
+    for mixed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+        let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+        let mut files = vec![("empty.bin", "")];
+        if mixed {
+            files.push(("data.bin", "hello"));
+        }
+        let mut paths = Vec::new();
+        for (name, contents) in &files {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let pid = s.core.pair_with_qr(r.core.begin_pairing_qr().unwrap()).unwrap();
+        let tid = s.core.send(pid.clone(), paths).unwrap();
+        let timeout = Duration::from_secs(15);
+        let fids = wait_for(&r.rx, timeout, "offer", |e| match e {
+            CoreEvent::IncomingOffer { transfer_id, files, .. } if transfer_id == &tid => {
+                Some(files.iter().map(|f| f.fid).collect::<Vec<_>>())
+            }
+            _ => None,
+        });
+        assert_eq!(fids.len(), files.len());
+        r.core.respond_to_offer(tid.clone(), fids.clone()).unwrap();
+
+        let mut progress = Vec::new();
+        for _ in &files {
+            progress.push(wait_for(&s.rx, timeout, "sender final progress", |e| match e {
+                CoreEvent::Progress { transfer_id, file_id, bytes_done, total_bytes, .. }
+                    if transfer_id == &tid && bytes_done == total_bytes => Some((*file_id, *bytes_done)),
+                _ => None,
+            }));
+        }
+        for (fid, (_, contents)) in fids.iter().zip(&files) {
+            assert!(progress.contains(&(*fid, contents.len() as u64)));
+        }
+
+        let mut ready = Vec::new();
+        for _ in &files {
+            ready.push(wait_for(&r.rx, timeout, "FileReady", |e| match e {
+                CoreEvent::FileReady { transfer_id, staged_path, .. } if transfer_id == &tid => {
+                    Some(PathBuf::from(staged_path))
+                }
+                _ => None,
+            }));
+        }
+        let check_done = |node: &Node, bytes| {
+            let result = wait_for(&node.rx, timeout, "TransferDone", |e| match e {
+                CoreEvent::TransferDone {
+                    transfer_id, ok_files, failed_files, bytes_transferred, ..
+                } if transfer_id == &tid => Some((*ok_files, *failed_files, *bytes_transferred)),
+                _ => None,
+            });
+            assert_eq!(result, (files.len() as u32, 0, bytes));
+        };
+        let total = files.iter().map(|(_, contents)| contents.len() as u64).sum();
+        check_done(&r, total);
+        assert_eq!(r.core.transfer_stats(&tid).unwrap().bytes_this_attempt, total);
+        assert!(matches!(r.core.cancel(tid.clone(), None), Err(WoooshError::UnknownTransfer(_))));
+        check_done(&s, total);
+        for (name, contents) in &files {
+            let path = r.staging().join(&tid).join("files").join(name);
+            assert!(ready.contains(&path));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), *contents);
+            std::fs::remove_file(path).unwrap();
+        }
+
+        // A lost DONE can cause a resume after the shell has routed the files.
+        s.core.resume_transfer(pid, tid.clone()).unwrap();
+        check_done(&s, 0);
+        assert_eq!(r.core.transfer_stats(&tid).unwrap().bytes_this_attempt, total);
+        assert!(matches!(r.core.cancel(tid.clone(), None), Err(WoooshError::UnknownTransfer(_))));
+        assert_eq!(std::fs::read_dir(r.staging().join(&tid).join("files")).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn concurrent_files_with_the_same_name_preserve_every_payload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let mut paths = Vec::new();
+    let mut expected = Vec::new();
+    for seed in 0..8 {
+        let dir = tmp.path().join(seed.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("same.txt");
+        write_random_file(&path, MIB, seed);
+        expected.push(b3_of(&path));
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let pid = s.core.pair_with_qr(r.core.begin_pairing_qr().unwrap()).unwrap();
+    let tid = s.core.send(pid, paths).unwrap();
+    let timeout = Duration::from_secs(15);
+    let fids = wait_for(&r.rx, timeout, "offer", |e| match e {
+        CoreEvent::IncomingOffer { transfer_id, files, .. } if transfer_id == &tid => {
+            Some(files.iter().map(|f| f.fid).collect())
+        }
+        _ => None,
+    });
+    r.core.respond_to_offer(tid.clone(), fids).unwrap();
+    let counts = wait_for(&r.rx, timeout, "completion", |e| match e {
+        CoreEvent::TransferDone { transfer_id, ok_files, failed_files, .. } if transfer_id == &tid => {
+            Some((*ok_files, *failed_files))
+        }
+        _ => None,
+    });
+    assert_eq!(counts, (8, 0));
+    let dir = r.staging().join(&tid).join("files");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 8);
+    let mut actual = vec![b3_of(&dir.join("same.txt"))];
+    for i in 2..=8 {
+        actual.push(b3_of(&dir.join(format!("same ({i}).txt"))));
+    }
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn ledger_write_failure_does_not_interrupt_pipelined_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let paths = (0..12).map(|i| {
+        let path = tmp.path().join(format!("{i}.txt"));
+        std::fs::write(&path, b"hello").unwrap();
+        path.to_string_lossy().into_owned()
+    }).collect();
+    let pid = s.core.connect_peer(r.addr(), None).unwrap();
+    let tid = s.core.send(pid, paths).unwrap();
+    let timeout = Duration::from_secs(15);
+    let fids = wait_for(&r.rx, timeout, "offer", |e| match e {
+        CoreEvent::IncomingOffer { transfer_id, files, .. } if transfer_id == &tid => {
+            Some(files.iter().map(|f| f.fid).collect())
+        }
+        _ => None,
+    });
+    // Block only the ledger rename, including the first save on acceptance.
+    std::fs::create_dir_all(r.staging().join(&tid).join("ledger.json")).unwrap();
+    r.core.respond_to_offer(tid.clone(), fids).unwrap();
+    for node in [&r, &s] {
+        let counts = wait_for(&node.rx, timeout, "completion", |e| match e {
+            CoreEvent::TransferDone { transfer_id, ok_files, failed_files, .. }
+                if transfer_id == &tid => Some((*ok_files, *failed_files)),
+            _ => None,
+        });
+        assert_eq!(counts, (12, 0));
+    }
+}
+
+#[test]
+fn resume_after_finalize_io_error_in_the_same_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let path = tmp.path().join("data.bin");
+    // End exactly on a checkpoint boundary, with one earlier prefix to resume.
+    write_random_file(&path, 32 * MIB, 42);
+    let pid = s.core.pair_with_qr(r.core.begin_pairing_qr().unwrap()).unwrap();
+    let tid = s.core.send(pid.clone(), vec![path.to_string_lossy().into_owned()]).unwrap();
+    let timeout = Duration::from_secs(15);
+    let fid = wait_for(&r.rx, timeout, "offer", |e| match e {
+        CoreEvent::IncomingOffer { transfer_id, files, .. } if transfer_id == &tid => {
+            Some(files[0].fid)
+        }
+        _ => None,
+    });
+    // Preallocation succeeds, but the destination directory cannot be created.
+    let dir = r.staging().join(&tid);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = dir.join("files");
+    std::fs::write(&files, b"blocked").unwrap();
+    r.core.respond_to_offer(tid.clone(), vec![fid]).unwrap();
+    wait_for(&r.rx, timeout, "resumable I/O error", |e| match e {
+        CoreEvent::TransferError { transfer_id, resumable: true, error }
+            if transfer_id == &tid && error.starts_with("i/o error") => Some(()),
+        _ => None,
+    });
+    std::fs::remove_file(&files).unwrap();
+    s.core.resume_transfer(pid, tid.clone()).unwrap();
+    let bytes = wait_for(&s.rx, timeout, "resumed completion", |e| match e {
+        CoreEvent::TransferDone { transfer_id, bytes_transferred, .. } if transfer_id == &tid => {
+            Some(*bytes_transferred)
+        }
+        _ => None,
+    });
+    assert_eq!(bytes, 16 * MIB);
+    assert_eq!(b3_of(&files.join("data.bin")), b3_of(&path));
+}
+
 #[test]
 fn transfer_200mib_and_500_small_files() {
     let tmp = tempfile::tempdir().unwrap();
@@ -497,6 +978,16 @@ fn transfer_200mib_and_500_small_files() {
         },
     );
     assert_eq!((ok_r, fail_r), (501, 0));
+    // Completion must drain pending updates from every slot before a cold resume.
+    let ledger: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(r.staging().join(&tid).join("ledger.json")).unwrap(),
+    ).unwrap();
+    let entries = ledger["files"].as_object().unwrap();
+    assert_eq!(entries.len(), 501);
+    for entry in entries.values() {
+        assert_eq!(entry["done"], true);
+        assert_eq!(entry["verified_off"], entry["size"]);
+    }
     let (ok_s, fail_s, dur_s) = wait_for(
         &s.rx,
         Duration::from_secs(120),
@@ -799,6 +1290,25 @@ fn key_changed_on_pin_mismatch() {
 
     let ok_pid = s.core.connect_peer(victim.addr(), Some(victim.core.public_key().unwrap()));
     assert!(ok_pid.is_ok());
+}
+
+#[test]
+fn internet_ticket_key_changed_reports_presented_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let publisher = Node::start_offline_internet(tmp.path(), "publisher", Visibility::Everyone);
+    let client = Node::start_offline_internet(tmp.path(), "client", Visibility::Everyone);
+    let code = publisher.core.begin_internet_ticket().unwrap();
+    let mut ticket = wooosh_core::inet::NetTicket::parse(&code).unwrap();
+    ticket.node_id = [42; 32];
+
+    let err = client.core.redeem_ticket(ticket.encode()).unwrap_err();
+    assert!(matches!(err, WoooshError::KeyChanged), "got {err:?}");
+    let (expected, presented) = wait_for(&client.rx, Duration::from_secs(5), "KeyChanged", |e| match e {
+        CoreEvent::KeyChanged { expected_pubkey, presented_pubkey, .. } => Some((expected_pubkey.clone(), presented_pubkey.clone())),
+        _ => None,
+    });
+    assert_eq!(expected, ticket.node_id);
+    assert_eq!(presented, Some(publisher.core.public_key().unwrap()));
 }
 
 /// PROTOCOL.md §9, redeemer-sends direction; the shells ship the opposite one,
