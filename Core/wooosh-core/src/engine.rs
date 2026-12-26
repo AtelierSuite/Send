@@ -92,6 +92,8 @@ pub struct Peer {
     pub dn: Mutex<String>,
     /// Peer's HELLO `dt` (PROTOCOL.md §4.1), verbatim wire string.
     pub dt: Mutex<String>,
+    /// Set while this device waits for a reply to a token it presented here.
+    pair_waiter: Mutex<Option<oneshot::Sender<bool>>>,
     out_tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -419,7 +421,6 @@ struct Inner {
     events: std::sync::mpsc::Sender<CoreEvent>,
     peers: Mutex<HashMap<String, Arc<Peer>>>,
     qr_pending: Mutex<Option<QrPending>>,
-    qr_waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     sas: Mutex<HashMap<String, SasState>>,
     sends: Mutex<HashMap<[u8; 16], Arc<SendTransfer>>>,
     // A late resume can follow completion if the shell missed DONE.
@@ -636,7 +637,6 @@ impl Engine {
             ticket_pending: Mutex::new(None),
             ticket_task: Mutex::new(None),
             qr_pending: Mutex::new(None),
-            qr_waiters: Mutex::new(HashMap::new()),
             sas: Mutex::new(HashMap::new()),
             sends: Mutex::new(HashMap::new()),
             completed_sends: Mutex::new(VecDeque::new()),
@@ -775,11 +775,7 @@ impl Engine {
         key: [u8; 32],
     ) -> Result<String, PairFailure> {
         let (tx, rx) = oneshot::channel();
-        self.inner
-            .qr_waiters
-            .lock()
-            .unwrap()
-            .insert(peer.device_id.clone(), tx);
+        *peer.pair_waiter.lock().unwrap() = Some(tx);
         peer.send_msg(Msg::PairRequest { token: Some(token.to_vec()) });
         // A rejecting peer's close discards the buffered PAIR_REJECT frame, so
         // race the two or a rejection reads as a timeout.
@@ -791,9 +787,9 @@ impl Engine {
             }
         })
         .await;
-        // A leftover waiter would be resolved by a later reply on this id.
+        // A leftover waiter would be resolved by a later reply.
         if !matches!(outcome, Ok(Ok(Ok(_)))) {
-            self.inner.qr_waiters.lock().unwrap().remove(&peer.device_id);
+            peer.pair_waiter.lock().unwrap().take();
         }
         match outcome {
             Ok(Ok(Ok(true))) => Ok(peer.device_id.clone()),
@@ -1467,6 +1463,7 @@ impl Inner {
             ticket_authorized: AtomicBool::new(false),
             dn: Mutex::new(peer_dn.clone()),
             dt: Mutex::new(peer_dt.clone()),
+            pair_waiter: Mutex::new(None),
             out_tx,
         });
         self.peers.lock().unwrap().insert(device_id.clone(), peer.clone());
@@ -1595,29 +1592,32 @@ impl Inner {
                 let code = transport::derive_sas(&peer.conn)?;
                 self.new_sas_entry(peer, code);
             }
-            Msg::PairAccept if peer.conn.is_internet() => {
+            Msg::PairAccept => {
+                let Some(waiter) = peer.pair_waiter.lock().unwrap().take() else {
+                    if !trusted {
+                        self.untrusted_violation(peer, "PAIR_ACCEPT");
+                    }
+                    return Ok(());
+                };
+                if !peer.conn.is_internet() {
+                    let dn = self.pin_peer(peer)?;
+                    let _ = waiter.send(true);
+                    self.emit(CoreEvent::PairingResult {
+                        peer_id: peer.device_id.clone(),
+                        peer_pubkey: peer.pubkey.to_vec(),
+                        fingerprint: peer.fingerprint(),
+                        success: true,
+                        message: Some(dn),
+                    });
+                    return Ok(());
+                }
                 // Symmetric with the publisher: one-shot, no trust written.
                 peer.ticket_authorized.store(true, Ordering::SeqCst);
-                if let Some(tx) = self.qr_waiters.lock().unwrap().remove(&peer.device_id) {
-                    let _ = tx.send(true);
-                }
+                let _ = waiter.send(true);
                 self.emit(CoreEvent::TicketRedeemed {
                     peer_id: peer.device_id.clone(),
                     peer_pubkey: peer.pubkey.to_vec(),
                     device_name: peer.dn.lock().unwrap().clone(),
-                });
-            }
-            Msg::PairAccept => {
-                let dn = self.pin_peer(peer)?;
-                if let Some(tx) = self.qr_waiters.lock().unwrap().remove(&peer.device_id) {
-                    let _ = tx.send(true);
-                }
-                self.emit(CoreEvent::PairingResult {
-                    peer_id: peer.device_id.clone(),
-                    peer_pubkey: peer.pubkey.to_vec(),
-                    fingerprint: peer.fingerprint(),
-                    success: true,
-                    message: Some(dn),
                 });
             }
             Msg::PairConfirm => {
@@ -1637,7 +1637,7 @@ impl Inner {
             }
             Msg::PairReject => {
                 self.sas.lock().unwrap().remove(&peer.device_id);
-                if let Some(tx) = self.qr_waiters.lock().unwrap().remove(&peer.device_id) {
+                if let Some(tx) = peer.pair_waiter.lock().unwrap().take() {
                     let _ = tx.send(false);
                 }
                 self.emit(CoreEvent::PairingResult {

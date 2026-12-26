@@ -1134,6 +1134,45 @@ fn untrusted_channel_restrictions() {
     assert!(!s.core.peer_connected(&pid2));
 }
 
+#[test]
+fn pairing_reply_without_a_request_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = Node::start_offline_internet(tmp.path(), "waiting", Visibility::Everyone);
+    let b = Node::start_offline_internet(tmp.path(), "replying", Visibility::Everyone);
+    let b_id = b.core.device_id().unwrap();
+    let expect_refusal = |node: &Node, peer_id: &str| {
+        wait_for(&node.rx, Duration::from_secs(10), "disconnect", |e| match e {
+            CoreEvent::PeerDisconnected { peer_id: p } if p == peer_id => Some(()),
+            CoreEvent::PairingResult { success: true, .. } => panic!("paired without a request"),
+            _ => None,
+        });
+        assert!(a.core.trusted_peers().unwrap().is_empty());
+    };
+
+    let a_id = b.core.connect_peer(a.addr(), None).unwrap();
+    b.core.debug_send_control(&a_id, Msg::PairAccept).unwrap();
+    expect_refusal(&a, &b_id);
+
+    // Showing a code does not stand in for a request this device sent.
+    a.core.begin_pairing_qr().unwrap();
+    b.core.connect_peer(a.addr(), None).unwrap();
+    b.core.debug_send_control(&a_id, Msg::PairAccept).unwrap();
+    expect_refusal(&a, &b_id);
+
+    // A one-time code never becomes a pairing, even with a second connection open.
+    let ticket = b.core.begin_internet_ticket().unwrap();
+    a.core.redeem_ticket(ticket).unwrap();
+    b.drain();
+    a.drain();
+    b.core.connect_peer(a.addr(), None).unwrap();
+    b.core.debug_send_control(&a_id, Msg::PairAccept).unwrap();
+    expect_refusal(&a, &b_id);
+
+    let qr = b.core.begin_pairing_qr().unwrap();
+    a.core.pair_with_qr(qr).unwrap();
+    assert_eq!(a.core.trusted_peers().unwrap().len(), 1);
+}
+
 /// SAS pairing never hands the shell a public key, so §4.5 pinning has to work
 /// with the core re-deriving the pin from its own trust store.
 #[test]
