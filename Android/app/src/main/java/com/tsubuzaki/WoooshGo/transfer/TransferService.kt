@@ -38,6 +38,8 @@ class TransferService : Service() {
     /** The service starts before TransferStarted, so it stops only after work was seen. */
     private var sawWork = false
 
+    private var lastStartId = 0
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -47,6 +49,7 @@ class TransferService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val transferManager = (application as WoooshApplication).transferManager
+        lastStartId = startId
 
         if (intent?.action == ACTION_CANCEL_ALL) {
             transferManager.cancelAll()
@@ -85,6 +88,8 @@ class TransferService : Service() {
                 delay(STARTUP_GRACE_MS)
                 if (!sawWork) stopService()
             }
+        } else if (sawWork && !transferManager.serviceNeeded.value) {
+            stopService()
         }
         return START_NOT_STICKY
     }
@@ -101,7 +106,8 @@ class TransferService : Service() {
     private fun stopService() {
         releaseWakeLock()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        // Android ends the process if a start request is still on its way when the service stops.
+        stopSelf(lastStartId)
     }
 
     private fun createChannel() {

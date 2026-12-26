@@ -311,7 +311,6 @@ class TransferManager(
     private fun onEvent(event: CoreEvent) {
         when (event) {
             is CoreEvent.TransferStarted -> {
-                endPending(event.transferId)
                 clearOutgoingOffer(event.transferId)
                 manifests[event.transferId] = event.manifest.associateBy { it.id }
                 peerIdByTransfer[event.transferId] = event.peer.id
@@ -333,6 +332,7 @@ class TransferManager(
                         files = event.manifest.map { FileState(it) },
                     )
                 }
+                endPending(event.transferId)
                 ensureServiceRunning()
             }
 
