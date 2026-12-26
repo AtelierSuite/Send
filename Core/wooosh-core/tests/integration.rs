@@ -81,9 +81,8 @@ impl Node {
             let ks: Arc<dyn KeyStore> = FileKeyStore::new(ks_path.clone());
             match core.start(cfg.clone(), ks, Arc::new(Listener(tx))) {
                 Ok(()) => return Node { core, rx, dir },
-                Err(e) if Instant::now() < deadline => {
+                Err(_) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(100));
-                    let _ = e;
                 }
                 Err(e) => panic!("node {name} failed to start on {listen}: {e}"),
             }
@@ -1374,10 +1373,6 @@ fn internet_ticket_transfer_end_to_end() {
     assert_eq!(
         wooosh_core::device_id_for(r.core.public_key().unwrap()).unwrap(),
         peer_id
-    );
-    assert_eq!(
-        wooosh_core::fingerprint_phrase_for(r.core.public_key().unwrap()).unwrap(),
-        fingerprint_phrase_for(r.core.public_key().unwrap()).unwrap()
     );
 
     // Redeeming authorises one session and pairs nothing (PROTOCOL.md §9.8).

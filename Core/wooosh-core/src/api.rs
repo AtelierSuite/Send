@@ -156,12 +156,16 @@ pub struct TrustedPeer {
     pub last_seen: u64,
 }
 
+fn pubkey32(bytes: &[u8]) -> Result<[u8; 32], WoooshError> {
+    <[u8; 32]>::try_from(bytes)
+        .map_err(|_| WoooshError::InvalidArgument("pubkey must be 32 bytes".into()))
+}
+
 /// 6-word verification phrase for a peer key (PROTOCOL.md §2); shells must
 /// never reimplement the wordlist. Errors unless `pubkey` is 32 bytes.
 #[uniffi::export]
 pub fn fingerprint_phrase_for(pubkey: Vec<u8>) -> Result<String, WoooshError> {
-    let pk = <[u8; 32]>::try_from(pubkey.as_slice())
-        .map_err(|_| WoooshError::InvalidArgument("pubkey must be 32 bytes".into()))?;
+    let pk = pubkey32(&pubkey)?;
     Ok(crate::identity::fingerprint_phrase_for(&pk))
 }
 
@@ -169,8 +173,7 @@ pub fn fingerprint_phrase_for(pubkey: Vec<u8>) -> Result<String, WoooshError> {
 /// carry as `peer_id`. Errors unless `pubkey` is 32 bytes.
 #[uniffi::export]
 pub fn device_id_for(pubkey: Vec<u8>) -> Result<String, WoooshError> {
-    let pk = <[u8; 32]>::try_from(pubkey.as_slice())
-        .map_err(|_| WoooshError::InvalidArgument("pubkey must be 32 bytes".into()))?;
+    let pk = pubkey32(&pubkey)?;
     Ok(crate::identity::device_id_string_for(&pk))
 }
 
@@ -370,7 +373,7 @@ impl KeyStore for FileKeyStore {
 struct Started {
     runtime: tokio::runtime::Runtime,
     engine: std::sync::Arc<Engine>,
-    event_thread: Option<std::thread::JoinHandle<()>>,
+    event_thread: std::thread::JoinHandle<()>,
     event_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -478,7 +481,7 @@ impl WoooshCore {
         *guard = Some(Started {
             runtime,
             engine,
-            event_thread: Some(event_thread),
+            event_thread,
             event_stop,
         });
         Ok(())
@@ -489,16 +492,14 @@ impl WoooshCore {
     pub fn stop(&self) {
         let started = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(started) = started {
-            let Started { runtime, engine, mut event_thread, event_stop } = started;
+            let Started { runtime, engine, event_thread, event_stop } = started;
             engine.shutdown();
             runtime.shutdown_timeout(std::time::Duration::from_secs(2));
             event_stop.store(true, std::sync::atomic::Ordering::Relaxed);
             // The engine owns the event sender: drop it before the join or the
             // pump waits on a channel this scope holds open.
             drop(engine);
-            if let Some(t) = event_thread.take() {
-                let _ = t.join();
-            }
+            let _ = event_thread.join();
         }
     }
 
@@ -608,13 +609,7 @@ impl WoooshCore {
         addr: String,
         expected_pubkey: Option<Vec<u8>>,
     ) -> Result<String, WoooshError> {
-        let expected = match expected_pubkey {
-            Some(v) => Some(
-                <[u8; 32]>::try_from(v.as_slice())
-                    .map_err(|_| WoooshError::InvalidArgument("pubkey must be 32 bytes".into()))?,
-            ),
-            None => None,
-        };
+        let expected = expected_pubkey.map(|k| pubkey32(&k)).transpose()?;
         self.with_engine(|rt, e| rt.block_on(e.connect_peer(&addr, expected)))?
     }
 
@@ -661,8 +656,7 @@ impl WoooshCore {
     /// Next contact with that device is untrusted again. Returns false if the
     /// key was not pinned.
     pub fn revoke_peer(&self, pubkey: Vec<u8>) -> Result<bool, WoooshError> {
-        let pk = <[u8; 32]>::try_from(pubkey.as_slice())
-            .map_err(|_| WoooshError::InvalidArgument("pubkey must be 32 bytes".into()))?;
+        let pk = pubkey32(&pubkey)?;
         self.with_engine(|_, e| e.revoke_peer(&pk))?
     }
 }

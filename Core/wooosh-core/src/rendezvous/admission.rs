@@ -3,11 +3,12 @@
 //! for and caches what the Worker hands back, so a device attests about once a
 //! day rather than once per transfer (Play Integrity has a daily quota).
 
+use super::room::{b64, unb64};
 use crate::api::{AttestationKind, Attestor};
+use crate::trust::now_unix;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The Worker issues tokens for 24 h; refresh a little early so a token never
 /// expires between the check here and the Worker's.
@@ -49,26 +50,12 @@ pub struct Admission {
     last_was_cached: Mutex<bool>,
 }
 
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
 fn sha256(parts: &[&[u8]]) -> Vec<u8> {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     for p in parts {
         ctx.update(p);
     }
     ctx.finish().as_ref().to_vec()
-}
-
-fn b64(b: &[u8]) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
-}
-
-fn unb64(s: &str) -> Option<Vec<u8>> {
-    use base64::Engine as _;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).ok()
 }
 
 impl Admission {
@@ -120,7 +107,7 @@ impl Admission {
         {
             let c = self.cache.lock().unwrap();
             if let Some(t) = &c.token {
-                if c.token_exp > now() {
+                if c.token_exp > now_unix() {
                     return Evidence::Token(t.clone());
                 }
             }
@@ -190,7 +177,7 @@ impl Admission {
         let mut c = self.cache.lock().unwrap();
         if let Some(t) = token {
             c.token = Some(t.to_string());
-            c.token_exp = now() + TOKEN_LIFETIME_SECS;
+            c.token_exp = now_unix() + TOKEN_LIFETIME_SECS;
         }
         if let Some(k) = key_credential {
             c.key_credential = Some(k.to_string());

@@ -3,21 +3,14 @@
 //! never reaches the rendezvous: only the room ID does.
 
 use crate::error::WoooshError;
+use crate::pairing::{b64, pct_decode, pct_encode, QR_TOKEN_TTL};
+use crate::trust::now_unix;
 use base64::Engine as _;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use subtle::ConstantTimeEq;
+use std::time::Duration;
 
 /// Matches the QR token TTL (PROTOCOL.md §4.2): a ticket is a capability
 /// handed over in the moment, not a bookmark.
-pub const TICKET_TTL: Duration = Duration::from_secs(120);
-
-fn b64() -> base64::engine::GeneralPurpose {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
+pub const TICKET_TTL: Duration = QR_TOKEN_TTL;
 
 /// Wire form, one line, QR- and chat-safe:
 /// `wooosh-net:2?nid=<b64 32B>&tok=<b64 32B>&room=<b64 16B>&dn=<name>&exp=<unix>`
@@ -42,34 +35,6 @@ pub const TICKET_VERSION: u64 = 2;
 /// rendezvous, which never sees the token, cannot forge either.
 pub fn room_key(token: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key("wooosh room v2", token)
-}
-
-fn pct_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-fn pct_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hexpair = s.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hexpair, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 impl NetTicket {
@@ -138,38 +103,6 @@ impl NetTicket {
     }
 }
 
-/// Publisher-side state for an outstanding ticket: single-use, TTL-bound and
-/// compared in constant time, like the QR token (PROTOCOL.md §4.2 step 3).
-/// Expiry is what stops a ticket pasted into a chat months ago from working.
-pub struct TicketPending {
-    token: [u8; 32],
-    issued_at: Instant,
-    used: bool,
-}
-
-impl TicketPending {
-    pub fn new() -> (Self, [u8; 32]) {
-        use rand::RngCore;
-        let mut token = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut token);
-        (Self { token, issued_at: Instant::now(), used: false }, token)
-    }
-
-    pub fn redeem(&mut self, presented: &[u8]) -> bool {
-        if self.used || self.issued_at.elapsed() > TICKET_TTL {
-            return false;
-        }
-        if presented.len() != 32 {
-            return false;
-        }
-        let ok = presented.ct_eq(&self.token).unwrap_u8() == 1;
-        if ok {
-            self.used = true;
-        }
-        ok
-    }
-}
-
 pub fn new_expiry_unix() -> u64 {
     now_unix() + TICKET_TTL.as_secs()
 }
@@ -227,14 +160,6 @@ mod tests {
             b64().encode([0u8; 16])
         );
         assert!(NetTicket::parse(&short).is_err());
-    }
-
-    #[test]
-    fn ticket_token_is_single_use() {
-        let (mut p, token) = TicketPending::new();
-        assert!(!p.redeem(&[0u8; 32]));
-        assert!(p.redeem(&token));
-        assert!(!p.redeem(&token));
     }
 
     #[test]

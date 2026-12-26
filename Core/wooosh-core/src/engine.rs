@@ -8,10 +8,10 @@ use crate::conn::{Conn, ConnErr, ReadErr, RecvStream, SendStream};
 use crate::control::{FileMeta, Msg, ResumeHave, StreamHeader, MAX_FRAME, PROTOCOL_VERSION};
 use crate::error::{close_codes, WoooshError};
 use crate::identity::{self, Identity};
-use crate::inet::{self, NetTicket, TicketPending};
+use crate::inet::{self, NetTicket};
 use crate::rendezvous::{self, Admission, QuicRole, Role, RoomConn};
 use crate::ledger::{rehash_prefix, Ledger, LedgerFile};
-use crate::pairing::{self, QrPayload, QrPending};
+use crate::pairing::{self, PendingToken, QrPayload};
 use crate::sanitize;
 use crate::transport;
 use crate::trust::TrustStore;
@@ -411,7 +411,7 @@ struct Inner {
     /// Tests only: never take a direct path.
     force_relay: AtomicBool,
     admission: Admission,
-    ticket_pending: Mutex<Option<TicketPending>>,
+    ticket_pending: Mutex<Option<PendingToken>>,
     /// The published ticket's session while it is still being set up.
     ticket_task: Mutex<Option<tokio::task::AbortHandle>>,
     local_addr: SocketAddr,
@@ -420,7 +420,7 @@ struct Inner {
     staging: PathBuf,
     events: std::sync::mpsc::Sender<CoreEvent>,
     peers: Mutex<HashMap<String, Arc<Peer>>>,
-    qr_pending: Mutex<Option<QrPending>>,
+    qr_pending: Mutex<Option<PendingToken>>,
     sas: Mutex<HashMap<String, SasState>>,
     sends: Mutex<HashMap<[u8; 16], Arc<SendTransfer>>>,
     // A late resume can follow completion if the shell missed DONE.
@@ -559,12 +559,7 @@ fn is_private(ip: &IpAddr) -> bool {
 /// the bind address makes truthful.
 fn pairing_hints(bind_ip: IpAddr, lan_ips: &[IpAddr], port: u16) -> Vec<String> {
     let mut hints: Vec<String> = Vec::new();
-    let mut push = |ip: IpAddr| {
-        let h = SocketAddr::new(ip, port).to_string();
-        if !hints.contains(&h) {
-            hints.push(h);
-        }
-    };
+    let mut push = |ip: IpAddr| hints.push(SocketAddr::new(ip, port).to_string());
     if bind_ip.is_unspecified() {
         let mut lan: Vec<IpAddr> = lan_ips
             .iter()
@@ -580,14 +575,8 @@ fn pairing_hints(bind_ip: IpAddr, lan_ips: &[IpAddr], port: u16) -> Vec<String> 
             .collect();
         // Stable: keeps the default route ahead within each group.
         lan.sort_by_key(|ip| !is_private(ip));
-        let mut seen: Vec<IpAddr> = Vec::new();
-        lan.retain(|ip| {
-            let first = !seen.contains(ip);
-            if first {
-                seen.push(*ip);
-            }
-            first
-        });
+        let mut seen = HashSet::new();
+        lan.retain(|ip| seen.insert(*ip));
         for ip in lan.into_iter().take(MAX_QR_LAN_HINTS) {
             push(ip);
         }
@@ -713,7 +702,7 @@ impl Engine {
     }
 
     pub fn begin_pairing_qr(&self) -> String {
-        let (pending, token) = QrPending::new();
+        let (pending, token) = PendingToken::new();
         *self.inner.qr_pending.lock().unwrap() = Some(pending);
         let hints = pairing_hints(
             self.inner.local_addr.ip(),
@@ -822,7 +811,7 @@ impl Engine {
         self.end_internet_ticket();
         let room_id: [u8; 16] = rand::random();
         let room = RoomConn::open(&base, &room_id, Role::Pub, &self.inner.admission).await?;
-        let (pending, token) = TicketPending::new();
+        let (pending, token) = PendingToken::new();
         *self.inner.ticket_pending.lock().unwrap() = Some(pending);
         let inner = self.inner.clone();
         let opts = inner.session_options(inet::TICKET_TTL);
@@ -961,7 +950,7 @@ impl Engine {
         addr: &str,
         expected_pubkey: Option<[u8; 32]>,
     ) -> Result<String, WoooshError> {
-        let peer = self.inner.connect_to(addr, expected_pubkey, false).await?;
+        let peer = self.inner.connect_to(addr, expected_pubkey).await?;
         Ok(peer.device_id.clone())
     }
 
@@ -1222,10 +1211,9 @@ impl Inner {
         self: &Arc<Self>,
         addr: &str,
         expected_pubkey: Option<[u8; 32]>,
-        qr_context: bool,
     ) -> Result<Arc<Peer>, WoooshError> {
         let conn = self
-            .connect_quic(addr, expected_pubkey, qr_context, CONNECT_TIMEOUT)
+            .connect_quic(addr, expected_pubkey, false, CONNECT_TIMEOUT)
             .await?;
         self.clone().run_connection(conn, true).await
     }
@@ -1434,7 +1422,7 @@ impl Inner {
             let invited = if conn.is_internet() {
                 self.ticket_pending.lock().unwrap().is_some()
             } else {
-                self.qr_pending.lock().unwrap().as_ref().is_some_and(QrPending::is_live)
+                self.qr_pending.lock().unwrap().as_ref().is_some_and(PendingToken::is_live)
             };
             if matches!(vis, Visibility::PairedOnly) && !invited {
                 conn.close(close_codes::PAIRING_REQUIRED, b"PAIRING_REQUIRED");
@@ -2072,29 +2060,8 @@ impl Inner {
         }
         *rt.accepted.lock().unwrap() = Some(valid.iter().copied().collect());
         if !valid.is_empty() {
-            let (files, total): (Vec<OfferedFile>, u64) = {
-                let states = rt.files.lock().unwrap();
-                let files: Vec<OfferedFile> = valid
-                    .iter()
-                    .filter_map(|fid| states.get(fid))
-                    .map(|s| OfferedFile {
-                        fid: s.meta.fid,
-                        name: s.safe_name.clone(),
-                        rel_path: s.safe_rel.as_ref().map(|p| p.to_string_lossy().to_string()),
-                        size: s.meta.size,
-                        mime: s.meta.mime.clone(),
-                    })
-                    .collect();
-                let total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
-                (files, total)
-            };
-            self.emit(CoreEvent::TransferStarted {
-                transfer_id: tid_hex(&tid),
-                peer_id: rt.peer_id.clone(),
-                direction: TransferDirection::Receive,
-                files,
-                total_bytes: total,
-            });
+            let states = rt.files.lock().unwrap();
+            self.emit_receive_started(&rt, valid.iter().filter_map(|fid| states.get(fid)));
         }
         if valid.is_empty() {
             self.remove_recv(&rt);
@@ -2232,26 +2199,8 @@ impl Inner {
         }
         {
             let states = rt.files.lock().unwrap();
-            let files: Vec<OfferedFile> = states
-                .values()
-                .filter(|s| !s.done)
-                .map(|s| OfferedFile {
-                    fid: s.meta.fid,
-                    name: s.safe_name.clone(),
-                    rel_path: s.safe_rel.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    size: s.meta.size,
-                    mime: s.meta.mime.clone(),
-                })
-                .collect();
-            if !files.is_empty() {
-                let total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
-                self.emit(CoreEvent::TransferStarted {
-                    transfer_id: tid_hex(&tid),
-                    peer_id: rt.peer_id.clone(),
-                    direction: TransferDirection::Receive,
-                    files,
-                    total_bytes: total,
-                });
+            if states.values().any(|s| !s.done) {
+                self.emit_receive_started(&rt, states.values().filter(|s| !s.done));
             }
         }
         // Offset zero makes completed empty files indistinguishable from
@@ -2464,7 +2413,7 @@ impl Inner {
             {
                 since_progress = 0;
                 last_progress = Instant::now();
-                self.emit_progress(rt, fid, written, size);
+                self.emit_progress(&rt.tid, &rt.started_at, &rt.bytes_this_attempt, fid, written, size);
             }
         };
 
@@ -2487,7 +2436,7 @@ impl Inner {
                     if due {
                         let _ = rt.flush_ledger().await;
                     }
-                    self.emit_progress(rt, fid, size, size);
+                    self.emit_progress(&rt.tid, &rt.started_at, &rt.bytes_this_attempt, fid, size, size);
                     self.emit(CoreEvent::FileReady {
                         transfer_id: tid_hex(&rt.tid),
                         file_id: fid,
@@ -2527,13 +2476,21 @@ impl Inner {
         }
     }
 
-    fn emit_progress(&self, rt: &RecvTransfer, fid: u32, bytes: u64, total: u64) {
-        let elapsed = rt.started_at.lock().unwrap().elapsed().as_secs_f64();
-        let attempt = rt.bytes_this_attempt.load(Ordering::SeqCst);
+    fn emit_progress(
+        &self,
+        tid: &[u8; 16],
+        started_at: &Mutex<Instant>,
+        attempt: &AtomicU64,
+        fid: u32,
+        bytes: u64,
+        total: u64,
+    ) {
+        let elapsed = started_at.lock().unwrap().elapsed().as_secs_f64();
+        let attempt = attempt.load(Ordering::SeqCst);
         let rate = if elapsed > 0.0 { attempt as f64 / elapsed } else { 0.0 };
         let eta = if rate > 0.0 { ((total - bytes) as f64 / rate) as u64 } else { 0 };
         self.emit(CoreEvent::Progress {
-            transfer_id: tid_hex(&rt.tid),
+            transfer_id: tid_hex(tid),
             file_id: fid,
             bytes_done: bytes,
             total_bytes: total,
@@ -2809,14 +2766,37 @@ impl Inner {
             return Err(WoooshError::Protocol("invalid file in DECISION".into()));
         }
         *st.started_at.lock().unwrap() = Instant::now();
-        self.emit_transfer_started(st, TransferDirection::Send, &accepted);
+        self.emit_transfer_started(st, &accepted);
         self.stream_files(st, peer, &accepted).await
+    }
+
+    fn emit_receive_started<'a>(
+        &self,
+        rt: &RecvTransfer,
+        states: impl Iterator<Item = &'a RecvFileState>,
+    ) {
+        let files: Vec<OfferedFile> = states
+            .map(|s| OfferedFile {
+                fid: s.meta.fid,
+                name: s.safe_name.clone(),
+                rel_path: s.safe_rel.as_ref().map(|p| p.to_string_lossy().to_string()),
+                size: s.meta.size,
+                mime: s.meta.mime.clone(),
+            })
+            .collect();
+        let total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
+        self.emit(CoreEvent::TransferStarted {
+            transfer_id: tid_hex(&rt.tid),
+            peer_id: rt.peer_id.clone(),
+            direction: TransferDirection::Receive,
+            files,
+            total_bytes: total,
+        });
     }
 
     fn emit_transfer_started(
         &self,
         st: &SendTransfer,
-        direction: TransferDirection,
         accepted: &[u32],
     ) {
         let files: Vec<OfferedFile> = accepted
@@ -2834,7 +2814,7 @@ impl Inner {
         self.emit(CoreEvent::TransferStarted {
             transfer_id: tid_hex(&st.tid),
             peer_id: st.peer_id.clone(),
-            direction,
+            direction: TransferDirection::Send,
             files,
             total_bytes: total,
         });
@@ -2887,7 +2867,7 @@ impl Inner {
                 done.entry(fid).or_insert((true, None));
             }
         }
-        self.emit_transfer_started(&st, TransferDirection::Send, &accepted);
+        self.emit_transfer_started(&st, &accepted);
         self.stream_files(&st, &peer, &accepted).await
     }
 
@@ -3058,18 +3038,7 @@ impl Inner {
         }
         let mut remaining = size - off;
         let emit_progress = |sent: u64| {
-            let elapsed = st.started_at.lock().unwrap().elapsed().as_secs_f64();
-            let attempt = st.bytes_this_attempt.load(Ordering::SeqCst);
-            let rate = if elapsed > 0.0 { attempt as f64 / elapsed } else { 0.0 };
-            let eta = if rate > 0.0 { ((size - sent) as f64 / rate) as u64 } else { 0 };
-            self.emit(CoreEvent::Progress {
-                transfer_id: tid_hex(&st.tid),
-                file_id: fid,
-                bytes_done: sent,
-                total_bytes: size,
-                rate_bps: rate as u64,
-                eta_secs: eta,
-            });
+            self.emit_progress(&st.tid, &st.started_at, &st.bytes_this_attempt, fid, sent, size)
         };
         let mut sent = off;
         let mut since_progress = 0u64;

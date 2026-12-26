@@ -58,9 +58,6 @@ fn sanitize_name_for(name: &str, windows: bool) -> Result<String, SanitizeError>
     if stripped.is_empty() {
         return Err(SanitizeError::Empty);
     }
-    if stripped == ".." || stripped == "." {
-        return Err(SanitizeError::DotDot);
-    }
     if stripped.chars().any(|c| c.is_control()) {
         return Err(SanitizeError::ControlChars);
     }

@@ -3,7 +3,7 @@
 use crate::error::WoooshError;
 use crate::wordlist;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 
 #[derive(Clone)]
 pub struct Identity {
@@ -25,10 +25,6 @@ impl Identity {
 
     pub fn secret_bytes(&self) -> [u8; 32] {
         self.signing_key.to_bytes()
-    }
-
-    pub fn public_key(&self) -> VerifyingKey {
-        self.signing_key.verifying_key()
     }
 
     pub fn public_key_bytes(&self) -> [u8; 32] {
@@ -89,13 +85,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_id_is_stable_and_16_bytes() {
-        let id = Identity::generate();
-        let a = id.device_id();
-        let b = device_id_for(&id.public_key_bytes());
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 16);
-        let s = id.device_id_string();
+    fn device_id_matches_a_known_key() {
+        assert_eq!(device_id_string_for(&[0; 32]), "FLNI-HQMB-TJJX-FWXB-EOH4-DXWR-EM");
+    }
+
+    #[test]
+    fn device_id_string_is_grouped_base32() {
+        let s = Identity::generate().device_id_string();
         assert_eq!(s.replace('-', "").len(), 26);
         assert!(s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'));
     }

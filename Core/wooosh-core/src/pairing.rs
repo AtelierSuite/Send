@@ -4,13 +4,14 @@
 use crate::error::WoooshError;
 use base64::Engine as _;
 use rand::RngCore;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use crate::trust::now_unix;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 pub const QR_TOKEN_TTL: Duration = Duration::from_secs(120);
 pub const SAS_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn b64() -> base64::engine::GeneralPurpose {
+pub(crate) fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
 }
 
@@ -25,7 +26,7 @@ pub struct QrPayload {
     pub expires_unix: u64,
 }
 
-fn pct_encode(s: &str) -> String {
+pub(crate) fn pct_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -36,15 +37,12 @@ fn pct_encode(s: &str) -> String {
         .collect()
 }
 
-fn pct_decode(s: &str) -> Option<String> {
+pub(crate) fn pct_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() + 1 {
-                return None;
-            }
             let hexpair = s.get(i + 1..i + 3)?;
             out.push(u8::from_str_radix(hexpair, 16).ok()?);
             i += 3;
@@ -117,18 +115,18 @@ impl QrPayload {
     }
 
     pub fn is_expired(&self) -> bool {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        now > self.expires_unix
+        now_unix() > self.expires_unix
     }
 }
 
-pub struct QrPending {
+/// An outstanding pairing code or internet ticket.
+pub struct PendingToken {
     token: [u8; 32],
     issued_at: Instant,
     used: bool,
 }
 
-impl QrPending {
+impl PendingToken {
     pub fn new() -> (Self, [u8; 32]) {
         let mut token = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut token);
@@ -144,9 +142,6 @@ impl QrPending {
         if self.used || self.issued_at.elapsed() > QR_TOKEN_TTL {
             return false;
         }
-        if presented.len() != 32 {
-            return false;
-        }
         let ok = presented.ct_eq(&self.token).unwrap_u8() == 1;
         if ok {
             self.used = true;
@@ -156,11 +151,7 @@ impl QrPending {
 }
 
 pub fn new_expiry_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-        + QR_TOKEN_TTL.as_secs()
+    now_unix() + QR_TOKEN_TTL.as_secs()
 }
 
 #[cfg(test)]
@@ -203,8 +194,9 @@ mod tests {
 
     #[test]
     fn token_single_use_and_wrong_rejected() {
-        let (mut pending, token) = QrPending::new();
+        let (mut pending, token) = PendingToken::new();
         assert!(!pending.redeem(&[0u8; 32]));
+        assert!(!pending.redeem(&token[..31]));
         assert!(pending.redeem(&token));
         assert!(!pending.redeem(&token));
     }

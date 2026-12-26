@@ -42,13 +42,6 @@ impl Role {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tier {
-    App,
-    Hardware,
-    Unverified,
-}
-
 #[derive(Debug, Clone)]
 pub enum RoomEvent {
     Peer,
@@ -62,12 +55,10 @@ pub struct RoomConn {
     out: mpsc::UnboundedSender<Ws>,
     pub events: mpsc::UnboundedReceiver<RoomEvent>,
     relay_sink: Arc<Mutex<Option<Arc<PathSocket>>>>,
-    pub tier: Tier,
 }
 
 /// `https://` and `http://` are accepted for convenience and mapped to WebSocket schemes.
 fn room_url(base: &str, room: &[u8; 16], role: Role) -> Result<String, WoooshError> {
-    use base64::Engine as _;
     let base = base.trim_end_matches('/');
     let ws = if let Some(r) = base.strip_prefix("https://") {
         format!("wss://{r}")
@@ -78,7 +69,7 @@ fn room_url(base: &str, room: &[u8; 16], role: Role) -> Result<String, WoooshErr
     } else {
         return Err(WoooshError::InvalidArgument(format!("rendezvous url {base}: unsupported scheme")));
     };
-    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(room);
+    let id = b64(room);
     Ok(format!("{ws}/v1/room/{id}?role={}", role.wire()))
 }
 
@@ -86,12 +77,12 @@ fn unavailable(e: impl std::fmt::Display) -> WoooshError {
     WoooshError::RendezvousUnavailable(e.to_string())
 }
 
-fn b64(b: &[u8]) -> String {
+pub(super) fn b64(b: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 
-fn unb64(s: &str) -> Option<Vec<u8>> {
+pub(super) fn unb64(s: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')).ok()
 }
@@ -168,7 +159,7 @@ impl RoomConn {
             let _ = out_tx.send(Ws::Text(v.to_string().into()));
         };
         let deadline = tokio::time::Instant::now() + ADMIT_TIMEOUT;
-        let tier = loop {
+        loop {
             let msg = tokio::time::timeout_at(deadline, stream.next())
                 .await
                 .map_err(|_| unavailable("admission timed out"))?;
@@ -215,11 +206,7 @@ impl RoomConn {
                 }
                 Some("admitted") => {
                     admission.remember(v["token"].as_str(), v["key_credential"].as_str());
-                    break match v["tier"].as_str() {
-                        Some("app") => Tier::App,
-                        Some("hardware") => Tier::Hardware,
-                        _ => Tier::Unverified,
-                    };
+                    break;
                 }
                 Some("error") => {
                     let code = v["code"].as_str().unwrap_or("").to_string();
@@ -234,7 +221,7 @@ impl RoomConn {
                 }
                 _ => {}
             }
-        };
+        }
 
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let relay_sink: Arc<Mutex<Option<Arc<PathSocket>>>> = Arc::new(Mutex::new(None));
@@ -275,7 +262,7 @@ impl RoomConn {
             let _ = ev_tx.send(RoomEvent::Closed { reason });
         });
 
-        Ok(RoomConn { out: out_tx, events: ev_rx, relay_sink, tier })
+        Ok(RoomConn { out: out_tx, events: ev_rx, relay_sink })
     }
 
     pub fn send_json(&self, v: Value) {
