@@ -42,27 +42,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** The core boots asynchronously, so poll until it answers (PROTOCOL.md §2). */
-    val deviceIdFormatted: StateFlow<String?> = flow {
+    private fun fromCore(read: () -> String?): StateFlow<String?> = flow {
         while (true) {
-            val id = app.core.deviceId()
-            if (id != null) {
-                emit(id)
+            val value = read()
+            if (value != null) {
+                emit(value)
                 return@flow
             }
             delay(200)
         }
     }.stateIn(viewModelScope + Dispatchers.IO, SharingStarted.Eagerly, null)
 
-    val fingerprintPhrase: StateFlow<String?> = flow {
-        while (true) {
-            val phrase = app.core.fingerprintPhrase()
-            if (phrase != null) {
-                emit(phrase)
-                return@flow
-            }
-            delay(200)
-        }
-    }.stateIn(viewModelScope + Dispatchers.IO, SharingStarted.Eagerly, null)
+    val deviceIdFormatted: StateFlow<String?> = fromCore { app.core.deviceId() }
+
+    val fingerprintPhrase: StateFlow<String?> = fromCore { app.core.fingerprintPhrase() }
 
     val transfers: StateFlow<List<TransferUi>> = app.transferManager.transfers
     val hasActiveTransfers: StateFlow<Boolean> = app.transferManager.hasActiveTransfers

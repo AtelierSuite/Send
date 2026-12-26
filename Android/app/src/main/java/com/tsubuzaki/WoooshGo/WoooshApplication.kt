@@ -11,7 +11,6 @@ import com.tsubuzaki.WoooshGo.core.shareStagingRoot
 import com.tsubuzaki.WoooshGo.discovery.DiscoveryController
 import com.tsubuzaki.WoooshGo.identity.IdentityManager
 import com.tsubuzaki.WoooshGo.pairing.PairingManager
-import com.tsubuzaki.WoooshGo.peers.DeviceType
 import com.tsubuzaki.WoooshGo.settings.SettingsRepository
 import com.tsubuzaki.WoooshGo.settings.Visibility
 import com.tsubuzaki.WoooshGo.share.OutboxRepository
@@ -88,7 +87,7 @@ class WoooshApplication : Application() {
                 core.start(
                     CoreConfig(
                         displayName = settings.displayName,
-                        deviceType = deviceType(),
+                        deviceType = discovery.deviceType,
                         visibility = settings.visibility.toCore(),
                         stagingDir = stagingDir.absolutePath,
                         trustStorePath = File(filesDir, "trust/trust.json").absolutePath,
@@ -148,18 +147,6 @@ class WoooshApplication : Application() {
             }
         }
     }
-
-    override fun onTerminate() {
-        core.stop()
-        super.onTerminate()
-    }
-
-    private fun deviceType(): DeviceType =
-        if (resources.configuration.smallestScreenWidthDp >= 600) {
-            DeviceType.ANDROID_TABLET
-        } else {
-            DeviceType.ANDROID_PHONE
-        }
 
     private fun Visibility.toCore() = when (this) {
         Visibility.EVERYONE -> CoreVisibility.EVERYONE

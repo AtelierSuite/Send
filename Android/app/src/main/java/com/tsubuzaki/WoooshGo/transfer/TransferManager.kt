@@ -521,12 +521,8 @@ class TransferManager(
         }
     }
 
-    private fun clearOutgoingOffer(transferId: TransferId): OutgoingOffer? {
-        val removed = _outgoingOffers.value.firstOrNull { it.transferId == transferId }
-        if (removed != null) {
-            _outgoingOffers.update { list -> list.filterNot { it.transferId == transferId } }
-        }
-        return removed
+    private fun clearOutgoingOffer(transferId: TransferId) {
+        _outgoingOffers.update { list -> list.filterNot { it.transferId == transferId } }
     }
 
     private fun updateTransfer(transferId: TransferId, block: (TransferUi) -> TransferUi) {

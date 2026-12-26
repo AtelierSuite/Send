@@ -43,7 +43,7 @@ class DiscoveryController(
     )
 
     /** The TXT `dt` value (PROTOCOL.md §3.1); sw600dp picks the form factor. */
-    private val deviceType: DeviceType
+    val deviceType: DeviceType
         get() = if (appContext.resources.configuration.smallestScreenWidthDp >= 600) {
             DeviceType.ANDROID_TABLET
         } else {

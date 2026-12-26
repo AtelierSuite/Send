@@ -22,8 +22,6 @@ data class CoreConfig(
     val stagingDir: String,
     /** App-private; the core's pinned peer keys (PROTOCOL.md §4.5). */
     val trustStorePath: String,
-    /** Bind address; null = 0.0.0.0 on an ephemeral UDP port. */
-    val listenAddr: String? = null,
 )
 
 /** Keyed by DeviceID; [publicKey] is the key proven in the TLS handshake, or null. */

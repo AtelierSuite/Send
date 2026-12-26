@@ -99,7 +99,7 @@ class RealCore(
                         visibility = config.visibility.toFfi(),
                         stagingDir = config.stagingDir,
                         trustStorePath = config.trustStorePath,
-                        listenAddr = config.listenAddr,
+                        listenAddr = null,
                     ),
                     keyStore,
                     listener,
@@ -555,7 +555,6 @@ class RealCore(
 
     /** The core's exception detail strings are untranslatable and log-shaped, never copy. */
     private fun messageRes(error: Throwable): Int = when (error) {
-        is WoooshException.RelayFileTooLarge -> R.string.error_relay_file_too_large
         is WoooshException.RelayUnavailable -> R.string.error_relay_unavailable
         is WoooshException.RendezvousQuota -> R.string.error_internet_quota
         is WoooshException.RendezvousUnavailable, is WoooshException.RendezvousRetry ->
