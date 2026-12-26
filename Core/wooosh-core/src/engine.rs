@@ -152,6 +152,41 @@ impl SendFile {
 
 const RECENT_TRANSFERS: usize = 64;
 
+struct PreparingSend {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl PreparingSend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn wait_cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 struct SendTransfer {
     tid: [u8; 16],
     peer_id: String,
@@ -163,6 +198,7 @@ struct SendTransfer {
     control_changed: Notify,
     resume_replies: AtomicU64,
     cancelled: AtomicBool,
+    failed: AtomicBool,
     cancelled_fids: Mutex<HashSet<u32>>,
     bytes_this_attempt: AtomicU64,
     resumed_from: AtomicU64,
@@ -187,6 +223,7 @@ impl SendTransfer {
             control_changed: Notify::new(),
             resume_replies: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             cancelled_fids: Mutex::new(HashSet::new()),
             bytes_this_attempt: AtomicU64::new(0),
             resumed_from: AtomicU64::new(0),
@@ -217,12 +254,11 @@ impl SendTransfer {
     async fn wait_for_reply<T>(
         &self,
         peer: &Peer,
-        request: Msg,
+        mut request: Option<Msg>,
         timeout: Duration,
         reply_name: &str,
         reply: impl Fn() -> Option<T>,
     ) -> Result<Option<T>, WoooshError> {
-        let mut request = Some(request);
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
         loop {
@@ -449,6 +485,7 @@ struct Inner {
     peers: Mutex<HashMap<String, Arc<Peer>>>,
     qr_pending: Mutex<Option<PendingToken>>,
     sas: Mutex<HashMap<String, SasState>>,
+    preparing_sends: Mutex<HashMap<[u8; 16], Arc<PreparingSend>>>,
     sends: Mutex<HashMap<[u8; 16], Arc<SendTransfer>>>,
     // A late resume can follow completion if the shell missed DONE.
     completed_sends: Mutex<VecDeque<Arc<SendTransfer>>>,
@@ -654,6 +691,7 @@ impl Engine {
             ticket_task: Mutex::new(None),
             qr_pending: Mutex::new(None),
             sas: Mutex::new(HashMap::new()),
+            preparing_sends: Mutex::new(HashMap::new()),
             sends: Mutex::new(HashMap::new()),
             completed_sends: Mutex::new(VecDeque::new()),
             completed_recvs: Mutex::new(VecDeque::new()),
@@ -683,6 +721,9 @@ impl Engine {
     pub fn shutdown(&self) {
         self.inner.endpoint.close(close_codes::BYE.into(), b"bye");
         self.end_internet_ticket();
+        for (_, prep) in self.inner.preparing_sends.lock().unwrap().drain() {
+            prep.cancel();
+        }
         // The host stops the runtime immediately after shutdown returns.
         let recvs: Vec<_> = self.inner.recvs.lock().unwrap().values().cloned().collect();
         for rt in recvs {
@@ -1037,17 +1078,22 @@ impl Engine {
         }
         let peer = self.inner.get_peer(peer_id)?;
         let tid: [u8; 16] = rand::random();
+        let prep = PreparingSend::new();
+        self.inner.preparing_sends.lock().unwrap().insert(tid, prep.clone());
         let inner = self.inner.clone();
         let peer_id_owned = peer_id.to_string();
         tokio::spawn(async move {
-            if let Err(e) = inner.clone().run_send(tid, peer, files).await {
-                // Preparation failed before there was a transfer to resume.
-                inner.emit(CoreEvent::TransferError {
-                    transfer_id: tid_hex(&tid),
-                    error: e.to_string(),
-                    resumable: false,
-                });
-                log::warn!("send to {peer_id_owned} failed: {e}");
+            if let Err(e) = inner.clone().run_send(tid, peer, files, prep.clone()).await {
+                let still_preparing = inner.preparing_sends.lock().unwrap().remove(&tid).is_some();
+                if still_preparing && !prep.is_cancelled() {
+                    // Preparation failed before there was a transfer to resume.
+                    inner.emit(CoreEvent::TransferError {
+                        transfer_id: tid_hex(&tid),
+                        error: e.to_string(),
+                        resumable: false,
+                    });
+                    log::warn!("send to {peer_id_owned} failed: {e}");
+                }
             }
         });
         Ok(tid_hex(&tid))
@@ -1084,18 +1130,37 @@ impl Engine {
             return inner.cancel_file(tid, fid, None)
                 .ok_or_else(|| WoooshError::UnknownTransfer(tid_hex(&tid)));
         }
-        let peer_id = if let Some(st) = inner.sends.lock().unwrap().remove(&tid) {
-            st.cancel();
-            st.peer_id.clone()
-        } else if let Some(rt) = inner.recvs.lock().unwrap().remove(&tid) {
-            rt.cancelled.store(true, Ordering::SeqCst);
-            rt.flush_ledger();
-            rt.peer_id.clone()
-        } else {
-            return Err(WoooshError::UnknownTransfer(tid_hex(&tid)));
+        let notify_peer = {
+            // Lock sends before preparing_sends, matching the handoff in run_send.
+            let mut sends = inner.sends.lock().unwrap();
+            if let Some(st) = sends.remove(&tid) {
+                st.cancel();
+                Some((!st.failed.load(Ordering::SeqCst)).then(|| st.peer_id.clone()))
+            } else if let Some(prep) = inner.preparing_sends.lock().unwrap().remove(&tid) {
+                prep.cancel();
+                Some(None)
+            } else {
+                None
+            }
         };
-        if let Ok(peer) = inner.get_peer(&peer_id) {
-            peer.send_msg(Msg::Cancel { tid, fid });
+        let peer_id = match notify_peer {
+            Some(peer_id) => peer_id,
+            None => {
+                let rt = inner
+                    .recvs
+                    .lock()
+                    .unwrap()
+                    .remove(&tid)
+                    .ok_or_else(|| WoooshError::UnknownTransfer(tid_hex(&tid)))?;
+                rt.cancelled.store(true, Ordering::SeqCst);
+                rt.flush_ledger();
+                Some(rt.peer_id.clone())
+            }
+        };
+        if let Some(peer_id) = peer_id {
+            if let Ok(peer) = inner.get_peer(&peer_id) {
+                peer.send_msg(Msg::Cancel { tid, fid });
+            }
         }
         inner.emit(CoreEvent::TransferError {
             transfer_id: tid_hex(&tid),
@@ -1877,7 +1942,7 @@ impl Inner {
             if st.files.contains_key(&fid) {
                 let mut done = st.done.lock().unwrap();
                 if !done.contains_key(&fid) {
-                    if remote.is_none() {
+                    if remote.is_none() && !st.failed.load(Ordering::SeqCst) {
                         if let Ok(peer) = self.get_peer(&st.peer_id) {
                             peer.send_msg(Msg::Cancel { tid, fid: Some(fid) });
                         }
@@ -2681,6 +2746,7 @@ impl Inner {
         tid: [u8; 16],
         peer: Arc<Peer>,
         paths: Vec<PathBuf>,
+        prep: Arc<PreparingSend>,
     ) -> Result<(), WoooshError> {
         // §9.4: the redeemed token is the gate, since `trusted` is false.
         // Without it, anyone who learned the endpoint id gets the files.
@@ -2692,7 +2758,12 @@ impl Inner {
                 "refusing to send to an internet peer that has not redeemed a ticket".into(),
             ));
         }
-        if self.is_relayed(&peer).await {
+        let relayed = tokio::select! {
+            biased;
+            _ = prep.wait_cancelled() => return Ok(()),
+            relayed = self.is_relayed(&peer) => relayed,
+        };
+        if relayed {
             // Still relayed, so the cap applies (PROTOCOL.md §9.6). Metadata
             // only, and before the OFFER, so nothing is hashed or accepted.
             let to_check = paths.clone();
@@ -2711,9 +2782,14 @@ impl Inner {
         let mut metas = Vec::new();
         let mut total = 0u64;
         for (i, path) in paths.iter().enumerate() {
+            if prep.is_cancelled() {
+                return Ok(());
+            }
             let fid = (i + 1) as u32;
             let p = path.clone();
-            let (size, b3, mtime) = tokio::task::spawn_blocking(move || -> Result<_, WoooshError> {
+            let prep_blocking = prep.clone();
+            let hashed = tokio::task::spawn_blocking(move || -> Result<_, WoooshError> {
+                use std::io::Read as _;
                 let md = std::fs::metadata(&p)?;
                 let mtime = md
                     .modified()
@@ -2723,11 +2799,24 @@ impl Inner {
                     .unwrap_or(0);
                 let mut hasher = blake3::Hasher::new();
                 let mut f = std::fs::File::open(&p)?;
-                hasher.update_reader(&mut f)?;
-                Ok((md.len(), *hasher.finalize().as_bytes(), mtime))
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    if prep_blocking.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let n = f.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                Ok(Some((md.len(), *hasher.finalize().as_bytes(), mtime)))
             })
             .await
             .map_err(|e| WoooshError::Io(e.to_string()))??;
+            let Some((size, b3, mtime)) = hashed else {
+                return Ok(());
+            };
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -2747,9 +2836,18 @@ impl Inner {
         }
 
         let st = SendTransfer::new(tid, peer.device_id.clone(), Arc::new(files), total);
-        self.sends.lock().unwrap().insert(tid, st.clone());
+        {
+            let mut sends = self.sends.lock().unwrap();
+            let mut preparing = self.preparing_sends.lock().unwrap();
+            if preparing.remove(&tid).is_none() || prep.is_cancelled() {
+                return Ok(());
+            }
+            sends.insert(tid, st.clone());
+            // Queue OFFER under the lock so cancel cannot send CANCEL ahead of it.
+            peer.send_msg(Msg::Offer { tid, files: metas, total, note: None });
+        }
 
-        if let Err(e) = self.offer_and_stream(&st, &peer, metas).await {
+        if let Err(e) = self.offer_and_stream(&st, &peer).await {
             self.send_failed(&st, e);
         }
         Ok(())
@@ -2764,7 +2862,9 @@ impl Inner {
             error,
             WoooshError::Connect(_) | WoooshError::Io(_) | WoooshError::Transfer(_)
         );
-        if !resumable {
+        if resumable {
+            st.failed.store(true, Ordering::SeqCst);
+        } else {
             sends.remove(&st.tid);
         }
         self.emit(CoreEvent::TransferError {
@@ -2778,15 +2878,13 @@ impl Inner {
         self: &Arc<Self>,
         st: &Arc<SendTransfer>,
         peer: &Arc<Peer>,
-        metas: Vec<FileMeta>,
     ) -> Result<(), WoooshError> {
         let tid = st.tid;
-        let total = st.total;
         // Sender must not open file streams before DECISION (PROTOCOL.md §5).
         let Some(accepted) = st
             .wait_for_reply(
                 peer,
-                Msg::Offer { tid, files: metas, total, note: None },
+                None,
                 DECISION_TIMEOUT,
                 "DECISION",
                 || st.accepted.lock().unwrap().clone(),
@@ -2881,7 +2979,7 @@ impl Inner {
         let Some(()) = st
             .wait_for_reply(
                 &peer,
-                Msg::ResumeQ { tid: st.tid },
+                Some(Msg::ResumeQ { tid: st.tid }),
                 Duration::from_secs(30),
                 "RESUME_A",
                 || (st.resume_replies.load(Ordering::SeqCst) != previous).then_some(()),
