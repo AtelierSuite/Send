@@ -17,9 +17,11 @@ struct SendTransferSheet: View {
     @State private var sendFailed = false
     /// mDNS resolve + QUIC handshake, before the first byte moves; can fail on its own.
     @State private var connecting = false
+    @State private var sending: Task<Void, Never>?
     #if os(iOS)
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var loadingPhotos = false
+    @State private var photosSkipped = false
     #endif
 
     var body: some View {
@@ -50,19 +52,25 @@ struct SendTransferSheet: View {
             guard model.pendingShareBatch != nil else { return }
             await deliver { await model.sendPendingBatch(to: peer) }
         }
+        .onDisappear { sending?.cancel() }
         .fileImporter(
             isPresented: $showingFileImporter,
             allowedContentTypes: [.item],
             allowsMultipleSelection: true
         ) { result in
             guard case .success(let urls) = result, !urls.isEmpty else { return }
-            Task { await deliver { await model.sendFiles(to: peer, urls: urls) } }
+            sending = Task { await deliver { await model.sendFiles(to: peer, urls: urls) } }
         }
         .alert(L.t("error_send_failed_title"), isPresented: $sendFailed) {
             Button(L.t("action_ok"), role: .cancel) {}
         } message: {
             Text(model.lastSendError ?? L.t("error_send_failed_body"))
         }
+        #if os(iOS)
+        .alert(L.t("error_files_skipped"), isPresented: $photosSkipped) {
+            Button(L.t("action_ok"), role: .cancel) {}
+        }
+        #endif
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 480)
         #endif
@@ -73,7 +81,7 @@ struct SendTransferSheet: View {
         let result = await body()
         connecting = false
         transfer = result
-        sendFailed = result == nil
+        sendFailed = result == nil && !Task.isCancelled
     }
 
     /// The unpaired peer's consent sheet asks its user to compare against exactly this phrase.
@@ -170,10 +178,11 @@ struct SendTransferSheet: View {
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
             loadingPhotos = true
-            Task {
+            sending = Task {
                 // Imported as a file, never as `Data`, so the asset's own name survives.
                 var imported: [URL] = []
                 for (index, item) in items.enumerated() {
+                    guard !Task.isCancelled else { return }
                     if let media = try? await item.loadTransferable(type: PickedMediaFile.self) {
                         imported.append(media.url)
                     } else if let url = await fallbackImport(item, index: index) {
@@ -181,11 +190,11 @@ struct SendTransferSheet: View {
                         imported.append(url)
                     }
                 }
+                guard !Task.isCancelled else { return }
                 loadingPhotos = false
                 photoItems = []
-                if !imported.isEmpty {
-                    await deliver { await model.sendPickedMedia(to: peer, urls: imported) }
-                }
+                await deliver { await model.sendPickedMedia(to: peer, urls: imported) }
+                photosSkipped = transfer != nil && imported.count < items.count
             }
         }
         #endif
