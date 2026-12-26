@@ -307,6 +307,8 @@
     <string name="error_send_failed_body">Those files couldn\'t be sent. Try again.</string>
     <!-- Shown when the chosen files could not be read. -->
     <string name="error_files_unreadable">Those files couldn\'t be read. Try choosing them again.</string>
+    <!-- Shown when some of the chosen or shared files could not be read and the rest were sent. -->
+    <string name="error_files_skipped">Some files couldn\'t be read, so they were not sent.</string>
     <!-- Shown when picked photos or videos could not be prepared. -->
     <string name="error_files_unprepared">Those items couldn\'t be prepared for sending. Try again.</string>
     <!-- Shown when a device has been seen but not reached yet. %1$s is a device name. -->

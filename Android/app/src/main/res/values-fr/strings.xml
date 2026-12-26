@@ -152,6 +152,7 @@
     <string name="error_send_failed_title">Envoi impossible</string>
     <string name="error_send_failed_body">Ces fichiers n\'ont pas pu être envoyés. Réessayez.</string>
     <string name="error_files_unreadable">Ces fichiers n\'ont pas pu être lus. Sélectionnez-les à nouveau.</string>
+    <string name="error_files_skipped">Certains fichiers n\'ont pas pu être lus et n\'ont pas été envoyés.</string>
     <string name="error_files_unprepared">Ces éléments n\'ont pas pu être préparés pour l\'envoi. Réessayez.</string>
     <string name="error_still_resolving">Send recherche encore %1$s. Réessayez dans un instant.</string>
     <string name="error_unreachable">Send n\'a pas pu déterminer comment joindre « %1$s ». L\'appareil vient peut-être de se déconnecter.</string>

@@ -152,6 +152,7 @@
     <string name="error_send_failed_title">送信できませんでした</string>
     <string name="error_send_failed_body">それらのファイルを送信できませんでした。もう一度お試しください。</string>
     <string name="error_files_unreadable">それらのファイルを読み取れませんでした。もう一度選択してください。</string>
+    <string name="error_files_skipped">一部のファイルを読み取れなかったため、送信しませんでした。</string>
     <string name="error_files_unprepared">それらの項目を送信用に準備できませんでした。もう一度お試しください。</string>
     <string name="error_still_resolving">Send は %1$s を探しています。少し待ってからもう一度お試しください。</string>
     <string name="error_unreachable">Send は「%1$s」への接続方法を判別できませんでした。オフラインになった可能性があります。</string>

@@ -152,6 +152,7 @@
     <string name="error_send_failed_title">Det gick inte att skicka</string>
     <string name="error_send_failed_body">Filerna kunde inte skickas. Försök igen.</string>
     <string name="error_files_unreadable">Filerna kunde inte läsas. Välj dem igen.</string>
+    <string name="error_files_skipped">Vissa filer kunde inte läsas och skickades därför inte.</string>
     <string name="error_files_unprepared">Objekten kunde inte förberedas för sändning. Försök igen.</string>
     <string name="error_still_resolving">Send letar fortfarande efter %1$s. Försök igen om en stund.</string>
     <string name="error_unreachable">Send kunde inte avgöra hur ”%1$s” nås. Enheten kan just ha gått offline.</string>

@@ -152,6 +152,7 @@
     <string name="error_send_failed_title">Не удалось отправить</string>
     <string name="error_send_failed_body">Не удалось отправить эти файлы. Повторите попытку.</string>
     <string name="error_files_unreadable">Не удалось прочитать эти файлы. Выберите их ещё раз.</string>
+    <string name="error_files_skipped">Не удалось прочитать некоторые файлы, поэтому они не были отправлены.</string>
     <string name="error_files_unprepared">Не удалось подготовить эти объекты к отправке. Повторите попытку.</string>
     <string name="error_still_resolving">Send ещё ищет устройство %1$s. Повторите попытку через мгновение.</string>
     <string name="error_unreachable">Send не смог определить, как связаться с устройством «%1$s». Возможно, оно только что отключилось.</string>

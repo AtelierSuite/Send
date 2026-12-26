@@ -152,6 +152,7 @@
     <string name="error_send_failed_title">Versturen mislukt</string>
     <string name="error_send_failed_body">Die bestanden konden niet worden verstuurd. Probeer het opnieuw.</string>
     <string name="error_files_unreadable">Die bestanden konden niet worden gelezen. Kies ze opnieuw.</string>
+    <string name="error_files_skipped">Sommige bestanden konden niet worden gelezen en zijn niet verzonden.</string>
     <string name="error_files_unprepared">Die onderdelen konden niet worden klaargemaakt om te versturen. Probeer het opnieuw.</string>
     <string name="error_still_resolving">Send is %1$s nog aan het zoeken. Probeer het zo meteen opnieuw.</string>
     <string name="error_unreachable">Send kon niet bepalen hoe ‘%1$s’ te bereiken is. Mogelijk is het net offline gegaan.</string>

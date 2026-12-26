@@ -152,6 +152,7 @@
     <string name="error_send_failed_title">No se pudo enviar</string>
     <string name="error_send_failed_body">No se han podido enviar esos archivos. Vuelve a intentarlo.</string>
     <string name="error_files_unreadable">No se han podido leer esos archivos. Vuelve a seleccionarlos.</string>
+    <string name="error_files_skipped">No se han podido leer algunos archivos, así que no se han enviado.</string>
     <string name="error_files_unprepared">No se han podido preparar esos elementos para enviarlos. Vuelve a intentarlo.</string>
     <string name="error_still_resolving">Send todavía está buscando %1$s. Vuelve a intentarlo en un momento.</string>
     <string name="error_unreachable">Send no ha podido determinar cómo llegar a «%1$s». Puede que se haya desconectado hace un momento.</string>

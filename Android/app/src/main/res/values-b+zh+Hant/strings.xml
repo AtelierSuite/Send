@@ -152,6 +152,7 @@
     <string name="error_send_failed_title">無法傳送</string>
     <string name="error_send_failed_body">這些檔案無法傳送。請重試。</string>
     <string name="error_files_unreadable">無法讀取這些檔案。請重新選擇。</string>
+    <string name="error_files_skipped">部分檔案無法讀取，因此未傳送。</string>
     <string name="error_files_unprepared">無法準備這些項目以供傳送。請重試。</string>
     <string name="error_still_resolving">Send 仍在尋找 %1$s。請稍後重試。</string>
     <string name="error_unreachable">Send 無法判斷如何連線「%1$s」。它可能剛剛離線。</string>

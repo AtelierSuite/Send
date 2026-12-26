@@ -152,6 +152,7 @@
     <string name="error_send_failed_title">Senden nicht möglich</string>
     <string name="error_send_failed_body">Diese Dateien konnten nicht gesendet werden. Versuche es erneut.</string>
     <string name="error_files_unreadable">Diese Dateien konnten nicht gelesen werden. Wähle sie erneut aus.</string>
+    <string name="error_files_skipped">Einige Dateien konnten nicht gelesen werden und wurden nicht gesendet.</string>
     <string name="error_files_unprepared">Diese Objekte konnten nicht zum Senden vorbereitet werden. Versuche es erneut.</string>
     <string name="error_still_resolving">Send sucht noch nach %1$s. Versuche es gleich noch einmal.</string>
     <string name="error_unreachable">Send konnte nicht ermitteln, wie „%1$s“ erreichbar ist. Vielleicht ist es gerade offline gegangen.</string>

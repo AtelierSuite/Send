@@ -3,6 +3,7 @@ package com.tsubuzaki.WoooshGo.share
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -67,7 +68,8 @@ class ShareTargetActivity : ComponentActivity() {
 
         val app = application as WoooshApplication
         lifecycleScope.launch {
-            val staged = withContext(Dispatchers.IO) { stageAll(extractUris(intent)) }
+            val shared = extractUris(intent)
+            val staged = withContext(Dispatchers.IO) { stageAll(shared) }
             if (staged.isEmpty()) {
                 Toast.makeText(
                     this@ShareTargetActivity,
@@ -76,6 +78,14 @@ class ShareTargetActivity : ComponentActivity() {
                 ).show()
                 finish()
                 return@launch
+            }
+
+            if (staged.size < shared.size) {
+                Toast.makeText(
+                    this@ShareTargetActivity,
+                    getString(R.string.error_files_skipped),
+                    Toast.LENGTH_LONG,
+                ).show()
             }
 
             val shortcutId = intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)
@@ -127,7 +137,10 @@ class ShareTargetActivity : ComponentActivity() {
                     target.outputStream().use { input.copyTo(it) }
                 } ?: return@runCatching null
                 Uri.fromFile(target)
-            }.getOrNull()
+            }.getOrElse {
+                Log.w("WoooshShare", "could not stage $uri", it)
+                null
+            }
         }
         if (staged.isNotEmpty()) return staged
 

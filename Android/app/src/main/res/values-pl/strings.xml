@@ -152,6 +152,7 @@
     <string name="error_send_failed_title">Nie udało się wysłać</string>
     <string name="error_send_failed_body">Nie udało się wysłać tych plików. Spróbuj ponownie.</string>
     <string name="error_files_unreadable">Nie udało się odczytać tych plików. Wybierz je ponownie.</string>
+    <string name="error_files_skipped">Nie udało się odczytać niektórych plików, więc nie zostały wysłane.</string>
     <string name="error_files_unprepared">Nie udało się przygotować tych elementów do wysłania. Spróbuj ponownie.</string>
     <string name="error_still_resolving">Send nadal szuka urządzenia %1$s. Spróbuj ponownie za chwilę.</string>
     <string name="error_unreachable">Send nie ustalił, jak połączyć się z urządzeniem „%1$s”. Mogło właśnie przejść w tryb offline.</string>

@@ -184,6 +184,9 @@ class TransferManager(
                 val peerId = connect(peer, onlyTo)
                 persistReadGrants(uris)
                 val (transferId, fileCount) = core.send(peerId, uris)
+                if (fileCount < uris.size) {
+                    _errors.emit(context.getString(R.string.error_files_skipped))
+                }
                 requestedPeerNames[transferId] = peer.displayName
                 // DECISION can take two minutes; the service must survive that wait.
                 beginPending(transferId)
@@ -215,6 +218,9 @@ class TransferManager(
             try {
                 persistReadGrants(uris)
                 val (transferId, fileCount) = core.send(peerId, uris)
+                if (fileCount < uris.size) {
+                    _errors.emit(context.getString(R.string.error_files_skipped))
+                }
                 requestedPeerNames[transferId] = registry.peers.value
                     .firstOrNull { it.peerId == peerId }?.displayName
                     ?: context.getString(R.string.peer_unnamed)

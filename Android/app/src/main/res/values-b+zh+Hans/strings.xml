@@ -152,6 +152,7 @@
     <string name="error_send_failed_title">无法发送</string>
     <string name="error_send_failed_body">这些文件无法发送。请重试。</string>
     <string name="error_files_unreadable">无法读取这些文件。请重新选择。</string>
+    <string name="error_files_skipped">部分文件无法读取，因此未发送。</string>
     <string name="error_files_unprepared">无法准备这些项目以供发送。请重试。</string>
     <string name="error_still_resolving">Send 仍在查找 %1$s。请稍后重试。</string>
     <string name="error_unreachable">Send 无法确定如何连接“%1$s”。它可能刚刚离线。</string>
