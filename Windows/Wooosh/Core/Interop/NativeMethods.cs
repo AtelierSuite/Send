@@ -125,9 +125,4 @@ internal static partial class NativeMethods
 
     [LibraryImport(Library)]
     public static partial void uniffi_wooosh_core_fn_init_callback_vtable_coreeventlistener(IntPtr vtable);
-
-    /// <summary>Unused: the identity key must be DPAPI-wrapped on Windows (PROTOCOL.md §2).</summary>
-    [LibraryImport(Library)]
-    public static partial IntPtr uniffi_wooosh_core_fn_constructor_filekeystore_new(
-        RustBuffer path, ref RustCallStatus status);
 }

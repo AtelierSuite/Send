@@ -53,10 +53,7 @@ public sealed class PeerRegistry : IDisposable
                     ? existing.DisplayName
                     : displayName;
                 existing.DeviceType = deviceType;
-                if (port > 0)
-                {
-                    existing.Port = port;
-                }
+                existing.Port = port;
 
                 // A TXT-only refresh can carry no addresses; keep the resolved ones.
                 if (addresses.Count > 0)
@@ -71,7 +68,6 @@ public sealed class PeerRegistry : IDisposable
             var peer = new Peer
             {
                 Rid = rid,
-                DiscoveredAtTicks = now,
                 LastSeenTicks = now,
                 DisplayName = displayName,
                 DeviceType = deviceType,
@@ -82,7 +78,7 @@ public sealed class PeerRegistry : IDisposable
 
             _byRid[rid] = peer;
 
-            // Never Insert, never Sort: DiscoveredAtTicks is monotonic, so append order is discovery order.
+            // Never Insert, never Sort: append order is discovery order.
             Peers.Add(peer);
         });
     }
@@ -167,11 +163,7 @@ public sealed class PeerRegistry : IDisposable
         var now = Environment.TickCount64;
         foreach (var peer in Peers)
         {
-            var silent = now - peer.LastSeenTicks >= StaleThresholdMs;
-            if (peer.IsStale != silent)
-            {
-                peer.IsStale = silent;
-            }
+            peer.IsStale = now - peer.LastSeenTicks >= StaleThresholdMs;
         }
     }
 
