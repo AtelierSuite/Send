@@ -28,6 +28,7 @@ build/
 # Rust — target/ is ~5.5 GB
 target/
 Core/dist/
+Core/bindings/kotlin/
 
 # Android / Gradle
 .gradle/
