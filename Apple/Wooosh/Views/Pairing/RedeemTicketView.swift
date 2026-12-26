@@ -12,12 +12,13 @@ struct RedeemTicketView: View {
         Group {
             switch model.pairingPhase {
             case .connecting(let peerName):
-                connecting(peerName: peerName)
+                // Hole punching is slower than the LAN, and silence that long reads as a hang.
+                PairingProgress(peerName: peerName, message: L.t("other_device_connecting_body"))
             case .success, .redeemed:
                 // A hand-off, not a screen.
                 Color.clear.onAppear(perform: finish)
             case .failed(let message):
-                failure(message)
+                PairingFailure(message: message) { pastedCode = "" }
             case .idle:
                 scanner
             }
@@ -77,61 +78,6 @@ struct RedeemTicketView: View {
                     model.pairWithScannedCode(pastedCode)
                 }
                 .disabled(pastedCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-    }
-
-    // MARK: - Phases
-
-    private func connecting(peerName: String?) -> some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
-            VStack(spacing: 16) {
-                ProgressView()
-                    .controlSize(.large)
-                Text(peerName.map { L.f("transfer_connecting_to", $0) } ?? L.t("transfer_connecting_generic"))
-                    .font(.title3.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                // Hole punching is slower than the LAN, and silence that long reads as a hang.
-                Text(L.t("other_device_connecting_body"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: 420)
-            .padding(.horizontal, 24)
-            Spacer(minLength: 0)
-            SheetActions {
-                EmptyView()
-            } secondary: {
-                CancelButton { model.cancelPairing() }
-            }
-        }
-    }
-
-    private func failure(_ message: String) -> some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
-            VStack(spacing: 16) {
-                Image(systemName: "xmark.octagon.fill")
-                    .font(.system(size: 56))
-                    .foregroundStyle(.red)
-                Text(L.t("pairing_failed_title"))
-                    .font(.title3.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                Text(message)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: 420)
-            .padding(.horizontal, 24)
-            Spacer(minLength: 0)
-            SheetActions {
-                Button(L.t("action_try_again")) {
-                    model.resetPairingPhase()
-                    pastedCode = ""
-                }
             }
         }
     }

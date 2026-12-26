@@ -11,8 +11,6 @@ struct PickedMediaFile: Transferable {
     /// Our own copy: the URL handed to the import closure dies with it.
     let url: URL
 
-    var originalName: String { url.lastPathComponent }
-
     static var transferRepresentation: some TransferRepresentation {
         // Images and movies match most reliably; `.item` is the catch-all beneath
         // them (RAW, Live Photos, later additions). First match wins.
@@ -33,7 +31,7 @@ struct PickedMediaFile: Transferable {
         let directory = importsDirectory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let name = file.lastPathComponent.isEmpty ? "Media" : file.lastPathComponent
-        let destination = StorageRouter.uniqueDestination(for: name, in: directory)
+        let destination = AppGroup.uniqueDestination(for: name, in: directory)
         try FileManager.default.copyItem(at: file, to: destination)
         return PickedMediaFile(url: destination)
     }

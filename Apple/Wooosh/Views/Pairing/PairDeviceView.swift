@@ -33,7 +33,7 @@ struct PairDeviceView: View {
             Group {
                 switch model.pairingPhase {
                 case .connecting(let peerName):
-                    pairingProgress(peerName: peerName)
+                    PairingProgress(peerName: peerName, message: L.t("pairing_progress_body"))
                 case .success(let peer):
                     pairingSuccess(peer)
                 case .redeemed:
@@ -43,7 +43,7 @@ struct PairDeviceView: View {
                         dismiss()
                     }
                 case .failed(let message):
-                    pairingFailure(message)
+                    PairingFailure(message: message) { pastedPayload = "" }
                 case .idle:
                     content
                 }
@@ -213,79 +213,14 @@ struct PairDeviceView: View {
 
     // MARK: - Phases
 
-    /// Must always offer a way out: a user who cannot cancel a long connect force-quits.
-    private func pairingProgress(peerName: String?) -> some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
-            VStack(spacing: 16) {
-                ProgressView()
-                    .controlSize(.large)
-                Text(peerName.map { L.f("transfer_connecting_to", $0) } ?? L.t("transfer_connecting_generic"))
-                    .font(.title3.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                Text(L.t("pairing_progress_body"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: 420)
-            .padding(.horizontal, 24)
-            Spacer(minLength: 0)
-            SheetActions {
-                EmptyView()
-            } secondary: {
-                CancelButton { model.cancelPairing() }
-            }
-        }
-    }
-
     private func pairingSuccess(_ peer: PeerRef) -> some View {
-        phaseResult(
+        PairingResult(
             symbol: "checkmark.seal.fill",
             tint: .green,
             title: L.f("pairing_success_title", peer.displayName),
             message: L.t("pairing_success_body")
         ) {
             DoneButton { dismiss() }
-        }
-    }
-
-    private func pairingFailure(_ message: String) -> some View {
-        phaseResult(
-            symbol: "xmark.octagon.fill",
-            tint: .red,
-            title: L.t("pairing_failed_title"),
-            message: message
-        ) {
-            Button(L.t("action_try_again")) {
-                model.resetPairingPhase()
-                pastedPayload = ""
-            }
-        }
-    }
-
-    private func phaseResult<Action: View>(
-        symbol: String, tint: Color, title: String, message: String,
-        @ViewBuilder action: () -> Action
-    ) -> some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
-            VStack(spacing: 16) {
-                Image(systemName: symbol)
-                    .font(.system(size: 56))
-                    .foregroundStyle(tint)
-                Text(title)
-                    .font(.title3.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                Text(message)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: 420)
-            .padding(.horizontal, 24)
-            Spacer(minLength: 0)
-            SheetActions(primary: action)
         }
     }
 }

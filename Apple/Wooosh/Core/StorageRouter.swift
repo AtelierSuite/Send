@@ -73,21 +73,8 @@ enum StorageRouter {
     @discardableResult
     static func moveAvoidingCollision(from source: URL, intoDirectory directory: URL) throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let destination = uniqueDestination(for: source.lastPathComponent, in: directory)
+        let destination = AppGroup.uniqueDestination(for: source.lastPathComponent, in: directory)
         try FileManager.default.moveItem(at: source, to: destination)
         return destination
-    }
-
-    static func uniqueDestination(for filename: String, in directory: URL) -> URL {
-        let base = (filename as NSString).deletingPathExtension
-        let ext = (filename as NSString).pathExtension
-        var candidate = directory.appendingPathComponent(filename)
-        var counter = 2
-        while FileManager.default.fileExists(atPath: candidate.path) {
-            let name = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
-            candidate = directory.appendingPathComponent(name)
-            counter += 1
-        }
-        return candidate
     }
 }

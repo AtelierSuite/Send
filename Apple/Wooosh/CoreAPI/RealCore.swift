@@ -17,7 +17,6 @@ final class RealCore: WoooshCore {
     private var started = false
     private var translateTask: Task<Void, Never>?
     private var peerInfo: [String: PeerRef] = [:]
-    private var manifests: [String: [FileMeta]] = [:]
 
     private(set) var deviceID: String?
     private(set) var fingerprintPhrase: String?
@@ -46,7 +45,7 @@ final class RealCore: WoooshCore {
             visibility: config.visibility.ffi,
             stagingDir: config.stagingDirectory.path,
             trustStorePath: config.trustStoreURL.path,
-            listenAddr: config.listenAddress
+            listenAddr: nil
         )
         // Off the main actor: `start` calls the KeyStore synchronously, and a
         // Keychain prompt on the main thread freezes the UI.
@@ -154,27 +153,17 @@ final class RealCore: WoooshCore {
         }.value
     }
 
-    func ticketInfo(for ticket: String) -> TicketInfo? {
-        guard let info = try? WoooshCoreFFI.parseInternetTicket(ticket: ticket) else { return nil }
-        return TicketInfo(
-            publicKey: info.nodeId,
-            deviceID: info.deviceId,
-            deviceName: info.deviceName,
-            expired: info.expired
-        )
-    }
-
     @discardableResult
     func peerHint(forTicket ticket: String) -> PeerRef? {
-        guard let info = ticketInfo(for: ticket) else { return nil }
+        guard let info = try? WoooshCoreFFI.parseInternetTicket(ticket: ticket) else { return nil }
         let ref = PeerRef(
-            id: info.deviceID,
+            id: info.deviceId,
             displayName: info.deviceName ?? "Scanned Device",
             deviceType: nil,
-            fingerprint: fingerprintPhrase(forPublicKey: info.publicKey) ?? "",
-            publicKey: info.publicKey
+            fingerprint: fingerprintPhrase(forPublicKey: info.nodeId) ?? "",
+            publicKey: info.nodeId
         )
-        peerInfo[info.deviceID] = ref
+        peerInfo[info.deviceId] = ref
         return ref
     }
 
@@ -251,10 +240,6 @@ final class RealCore: WoooshCore {
         try? WoooshCoreFFI.fingerprintPhraseFor(pubkey: publicKey)
     }
 
-    func deviceID(forPublicKey publicKey: Data) -> String? {
-        try? WoooshCoreFFI.deviceIdFor(pubkey: publicKey)
-    }
-
     // MARK: - Event translation (main actor)
 
     private func translate(_ raw: WoooshCoreFFI.CoreEvent) {
@@ -315,13 +300,11 @@ final class RealCore: WoooshCore {
             )
             peerInfo[peerId] = ref
             let manifest = files.map(FileMeta.init(ffi:))
-            manifests[transferId] = manifest
             emit(.incomingOffer(transferID: TransferID(raw: transferId), from: ref,
                                 trusted: trusted, manifest: manifest))
 
         case .transferStarted(let transferId, let peerId, let direction, let files, _):
             let manifest = files.map(FileMeta.init(ffi:))
-            manifests[transferId] = manifest
             emit(.transferStarted(transferID: TransferID(raw: transferId), peerID: peerId,
                                   outgoing: direction == .send, manifest: manifest))
 
@@ -337,7 +320,6 @@ final class RealCore: WoooshCore {
                             stagedURL: URL(fileURLWithPath: stagedPath), kind: kind.appKind))
 
         case .transferDone(let transferId, let okFiles, _, let bytesTransferred, let durationMs):
-            manifests[transferId] = nil
             emit(.transferDone(
                 transferID: TransferID(raw: transferId),
                 summary: TransferSummary(fileCount: Int(okFiles),
@@ -432,8 +414,7 @@ private extension TrustedPeerInfo {
             displayName: ffi.deviceName,
             deviceType: ffi.deviceType?.appType,
             fingerprint: ffi.fingerprint,
-            pairedAt: Date(timeIntervalSince1970: TimeInterval(ffi.pairedAt)),
-            lastSeen: Date(timeIntervalSince1970: TimeInterval(ffi.lastSeen))
+            pairedAt: Date(timeIntervalSince1970: TimeInterval(ffi.pairedAt))
         )
     }
 }

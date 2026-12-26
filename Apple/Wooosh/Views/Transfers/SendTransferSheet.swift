@@ -116,7 +116,7 @@ struct SendTransferSheet: View {
             ?? (type?.conforms(to: .movie) == true ? "mov" : "jpg")
         let directory = PickedMediaFile.importsDirectory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = StorageRouter.uniqueDestination(for: "Media \(index + 1).\(ext)", in: directory)
+        let url = AppGroup.uniqueDestination(for: "Media \(index + 1).\(ext)", in: directory)
         do {
             try data.write(to: url, options: .atomic)
             return url

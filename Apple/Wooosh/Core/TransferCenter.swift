@@ -20,18 +20,6 @@ final class Transfer: Identifiable {
         case done(TransferSummary)
         case failed(message: String, resumable: Bool)
         case cancelled
-
-        static func == (lhs: State, rhs: State) -> Bool {
-            switch (lhs, rhs) {
-            case (.awaitingConsent, .awaitingConsent), (.connecting, .connecting),
-                 (.transferring, .transferring), (.done, .done), (.cancelled, .cancelled):
-                true
-            case (.failed(let m1, let r1), .failed(let m2, let r2)):
-                m1 == m2 && r1 == r2
-            default:
-                false
-            }
-        }
     }
 
     struct File: Identifiable {
@@ -145,13 +133,11 @@ final class TransferCenter {
         return transfer
     }
 
-    func accept(offer: Transfer, fileIDs: [UInt32]? = nil) {
-        let accepted = fileIDs ?? offer.files.map(\.id)
-        offer.files.removeAll { !accepted.contains($0.id) }
+    func accept(offer: Transfer) {
         offer.state = .transferring
         pendingOffer = nil
         transfers.append(offer)
-        core?.respondToOffer(transferID: offer.id, acceptedFileIDs: accepted)
+        core?.respondToOffer(transferID: offer.id, acceptedFileIDs: offer.files.map(\.id))
         requestNotificationAuthorization()
         updateKeepAwake()
     }
@@ -325,8 +311,7 @@ final class TransferCenter {
         KeepAwake.setActive(transfers.contains { $0.isActive })
         #if os(iOS)
         guard let snapshot = receiveSnapshot() else {
-            // `success` reports only that the session ended in an orderly way.
-            backgroundTask.finish(nil, success: true)
+            backgroundTask.finish()
             return
         }
         backgroundTask.begin(snapshot) { [weak self] in

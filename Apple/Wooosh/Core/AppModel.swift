@@ -62,7 +62,6 @@ final class AppModel {
     /// Identity comes from the core, the single source (PROTOCOL.md §2).
     private(set) var deviceIDString: String = L.t("settings_starting")
     private(set) var fingerprintPhrase: String = ""
-    private(set) var listenAddress: String = ""
     private(set) var startupError: String?
 
     var activeSAS: SASRequest?
@@ -220,8 +219,7 @@ final class AppModel {
                 deviceType: .current,
                 visibility: visibility,
                 stagingDirectory: Self.stagingDirectory,
-                trustStoreURL: Self.trustStoreURL,
-                listenAddress: nil
+                trustStoreURL: Self.trustStoreURL
             ))
             startupError = nil
         } catch {
@@ -230,7 +228,6 @@ final class AppModel {
         }
         deviceIDString = core.deviceID ?? L.t("settings_starting")
         fingerprintPhrase = core.fingerprintPhrase ?? ""
-        listenAddress = core.listenAddress ?? ""
         transfers.attach(core: core)
         trustStore.attach(core: core)
         // Before anything mints a code; it contacts nothing by itself.
@@ -639,7 +636,7 @@ final class AppModel {
         return urls.compactMap { url in
             let accessing = securityScoped && url.startAccessingSecurityScopedResource()
             defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-            let destination = StorageRouter.uniqueDestination(for: url.lastPathComponent, in: dir)
+            let destination = AppGroup.uniqueDestination(for: url.lastPathComponent, in: dir)
             do {
                 try FileManager.default.copyItem(at: url, to: destination)
                 return destination
@@ -682,7 +679,6 @@ final class AppModel {
             logger.error("No core listen port yet; not advertising")
             return
         }
-        listenAddress = core.listenAddress ?? ""
         discovery?.startAdvertising(
             displayName: displayName,
             deviceKind: .current,

@@ -15,13 +15,7 @@ enum BonjourResolver {
         txtPort: UInt16?,
         timeout: TimeInterval = 5
     ) async -> String? {
-        guard case .service(let name, let type, let domain, _) = result.endpoint else {
-            // Already an address (UDP-fallback discovery path, §3.2).
-            if case .hostPort(let host, let port) = result.endpoint {
-                return format(host: hostString(host), port: txtPort ?? port.rawValue)
-            }
-            return nil
-        }
+        guard case .service(let name, let type, let domain, _) = result.endpoint else { return nil }
 
         if let host = await resolveWithNetService(name: name, type: type, domain: domain,
                                                   timeout: timeout) {
@@ -78,29 +72,18 @@ enum BonjourResolver {
     /// reaches the same core anyway.
     private static func bestAddress(of service: NetService?) -> (address: String, port: UInt16)? {
         guard let service, let addresses = service.addresses else { return nil }
-        let ipv4 = addresses.compactMap(parse(sockaddr:)).filter(\.isIPv4)
-        guard let best = ipv4.first(where: { !$0.address.hasPrefix("127.") }) ?? ipv4.first
-        else { return nil }
-        return (best.address, best.port)
+        let ipv4 = addresses.compactMap(parse(sockaddr:))
+        return ipv4.first { !$0.address.hasPrefix("127.") } ?? ipv4.first
     }
 
-    private static func parse(sockaddr data: Data) -> (address: String, port: UInt16, isIPv4: Bool)? {
-        data.withUnsafeBytes { raw -> (String, UInt16, Bool)? in
-            guard let base = raw.bindMemory(to: sockaddr.self).baseAddress else { return nil }
+    private static func parse(sockaddr data: Data) -> (address: String, port: UInt16)? {
+        data.withUnsafeBytes { raw -> (String, UInt16)? in
+            guard let base = raw.bindMemory(to: sockaddr.self).baseAddress,
+                  base.pointee.sa_family == sa_family_t(AF_INET) else { return nil }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             guard getnameinfo(base, socklen_t(data.count), &host, socklen_t(host.count),
                               nil, 0, NI_NUMERICHOST) == 0 else { return nil }
-            let address = String(cString: host)
-            let family = base.pointee.sa_family
-            let port: UInt16
-            if family == sa_family_t(AF_INET) {
-                port = raw.load(fromByteOffset: 2, as: UInt16.self).bigEndian
-            } else if family == sa_family_t(AF_INET6) {
-                port = raw.load(fromByteOffset: 2, as: UInt16.self).bigEndian
-            } else {
-                return nil
-            }
-            return (address, port, family == sa_family_t(AF_INET))
+            return (String(cString: host), raw.load(fromByteOffset: 2, as: UInt16.self).bigEndian)
         }
     }
 

@@ -27,8 +27,6 @@ struct Peer: Identifiable {
     /// From TXT `dt`; `nil` renders neutrally, never guessed (PROTOCOL.md §3.1).
     var deviceKind: DeviceKind?
     var coreDeviceType: DeviceType?
-    /// The session's ordering key: append-only, never re-sorted (DESIGN.md §5).
-    let discoveredAt: ContinuousClock.Instant
     var isStale: Bool
     var corePeerID: String?
     /// Sticky across disconnects: a reconnect needs it to look up the pinned key.
@@ -42,7 +40,6 @@ struct Peer: Identifiable {
     var isRelayed: Bool = false
 
     var id: String { rid }
-    var isConnected: Bool { corePeerID != nil }
 
     /// TXT `dt` wins: it is the only source that tells an iPhone from a Pixel.
     var symbolName: String {
