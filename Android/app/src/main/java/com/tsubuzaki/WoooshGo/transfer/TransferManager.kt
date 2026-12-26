@@ -123,8 +123,6 @@ class TransferManager(
 
     private val requestedPeerNames = ConcurrentHashMap<TransferId, String>()
 
-    private val dismissedTransfers = ConcurrentHashMap.newKeySet<TransferId>()
-
     private val expectedTicketOffers = ConcurrentHashMap.newKeySet<String>()
     private val redeemedTicketPeers = ConcurrentHashMap<String, String>()
 
@@ -332,8 +330,7 @@ class TransferManager(
             dismissed.status == TransferStatus.FAILED &&
             dismissed.resumable
         ) {
-            dismissedTransfers.add(transferId)
-            core.cancel(transferId)
+            core.discardCopies(transferId)
         }
     }
 
@@ -438,9 +435,8 @@ class TransferManager(
                         resumable = event.resumable,
                     )
                 }
-                val wasDismissed = dismissedTransfers.remove(event.transferId)
                 // Failures before TransferStarted have no card to update.
-                if (!known && !wasDismissed) scope.launch {
+                if (!known) scope.launch {
                     _errors.emit(
                         transferErrorMessage(context, event.message)
                     )

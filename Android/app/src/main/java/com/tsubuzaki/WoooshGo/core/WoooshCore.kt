@@ -289,6 +289,8 @@ interface WoooshCore {
     fun respondToOffer(transferId: TransferId, acceptedFileIds: List<FileId>)
 
     fun cancel(transferId: TransferId)
+
+    fun discardCopies(transferId: TransferId)
 }
 
 class CoreException(message: String, cause: Throwable? = null) : Exception(message, cause)

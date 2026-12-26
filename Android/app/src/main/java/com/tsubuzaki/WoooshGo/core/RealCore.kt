@@ -395,6 +395,10 @@ class RealCore(
         }
     }
 
+    override fun discardCopies(transferId: TransferId) {
+        deleteCopies(transferId)
+    }
+
     /** file:// items are used in place; content:// is copied. */
     private fun materialise(uris: List<Uri>, outbox: File): List<String> = uris.mapNotNull { uri ->
         when (uri.scheme) {
