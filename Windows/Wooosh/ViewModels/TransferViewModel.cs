@@ -6,6 +6,7 @@ namespace Wooosh.ViewModels;
 public sealed partial class TransferViewModel : ObservableObject
 {
     private readonly Dictionary<FileId, string> _names;
+    private readonly Dictionary<FileId, long> _bytesByFile = [];
     private readonly long _totalBytes;
 
     private long _bytesTransferred;
@@ -61,7 +62,9 @@ public sealed partial class TransferViewModel : ObservableObject
 
     public void ApplyProgress(CoreEvent.Progress progress)
     {
-        _bytesTransferred = progress.Bytes;
+        // The core reports each file on its own.
+        _bytesByFile[progress.FileId] = progress.Bytes;
+        _bytesTransferred = _bytesByFile.Values.Sum();
         _rate = progress.Rate;
         _etaSeconds = progress.EtaSeconds;
 
