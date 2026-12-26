@@ -23,11 +23,12 @@ public static class Strings
     public static string Plural(string key, int count, params object[] args)
     {
         var category = PluralRules.CategoryFor(CultureInfo.CurrentUICulture, count);
-        var value = Loader.GetString($"{key}.{category}");
+        // The loader indexes a dot in a .resw name as a path, read back with a slash.
+        var value = Loader.GetString($"{key}/{category}");
         if (string.IsNullOrEmpty(value))
         {
             // Every locale defines Other; the narrower forms are optional per CLDR.
-            value = Loader.GetString($"{key}.Other");
+            value = Loader.GetString($"{key}/Other");
         }
 
         return string.IsNullOrEmpty(value)
