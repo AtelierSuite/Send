@@ -291,6 +291,7 @@ class RealCore(
                     publicKey = it.nodeId,
                     deviceName = it.deviceName,
                     expired = it.expired,
+                    ticketId = it.ticketId,
                 )
             }
 
@@ -406,7 +407,7 @@ class RealCore(
         is FfiEvent.PairingSas -> CoreEvent.PairingSas(peerRef(event.peerId), event.code)
 
         is FfiEvent.TicketRedeemed -> CoreEvent.TicketRedeemed(
-            PeerRef(
+            peer = PeerRef(
                 id = event.peerId,
                 displayName = event.deviceName.ifBlank { event.peerId },
                 fingerprint = fingerprintPhraseFor(event.peerPubkey).orEmpty(),
@@ -414,7 +415,9 @@ class RealCore(
                 paired = false,
                 publicKey = event.peerPubkey,
                 deviceType = peerCache[event.peerId]?.deviceType,
-            )
+            ),
+            ticketId = event.ticketId,
+            published = event.published,
         )
 
         is FfiEvent.PairingResult -> {
@@ -450,7 +453,7 @@ class RealCore(
                 deviceType = event.deviceType?.toApp(),
             )
             peerCache[event.peerId] = from
-            CoreEvent.IncomingOffer(event.transferId, from, event.files.map(::adaptFile))
+            CoreEvent.IncomingOffer(event.transferId, from, event.files.map(::adaptFile), event.ticketId)
         }
 
         is FfiEvent.TransferStarted -> CoreEvent.TransferStarted(

@@ -119,6 +119,7 @@ data class TicketInfo(
     val publicKey: ByteArray,
     val deviceName: String?,
     val expired: Boolean,
+    val ticketId: String,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -126,6 +127,7 @@ data class TicketInfo(
         return deviceId == other.deviceId &&
             deviceName == other.deviceName &&
             expired == other.expired &&
+            ticketId == other.ticketId &&
             publicKey.contentEquals(other.publicKey)
     }
 
@@ -133,6 +135,7 @@ data class TicketInfo(
         var result = deviceId.hashCode()
         result = 31 * result + (deviceName?.hashCode() ?: 0)
         result = 31 * result + expired.hashCode()
+        result = 31 * result + ticketId.hashCode()
         result = 31 * result + publicKey.contentHashCode()
         return result
     }
@@ -157,7 +160,11 @@ sealed interface CoreEvent {
     ) : CoreEvent
 
     /** Not a pairing: the authorisation dies with the connection (PROTOCOL.md §9.4). */
-    data class TicketRedeemed(val peer: PeerRef) : CoreEvent
+    data class TicketRedeemed(
+        val peer: PeerRef,
+        val ticketId: String,
+        val published: Boolean,
+    ) : CoreEvent
 
     data class TransferStarted(
         val transferId: TransferId,
@@ -170,6 +177,7 @@ sealed interface CoreEvent {
         val transferId: TransferId,
         val from: PeerRef,
         val manifest: List<FileMeta>,
+        val ticketId: String? = null,
     ) : CoreEvent
 
     data class Progress(

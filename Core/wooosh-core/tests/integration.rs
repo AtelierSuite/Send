@@ -1735,6 +1735,79 @@ fn internet_sas_codes_agree() {
     assert_eq!(a.len(), 6);
 }
 
+#[test]
+fn internet_ticket_direction_and_offer_consent_are_bound() {
+    let tmp = tempfile::tempdir().unwrap();
+    let publisher = Node::start_offline_internet(tmp.path(), "pub", Visibility::Everyone);
+    let redeemer = Node::start_offline_internet(tmp.path(), "red", Visibility::Everyone);
+
+    let ticket = publisher.core.begin_internet_ticket().unwrap();
+    let expected_id = wooosh_core::parse_internet_ticket(ticket.clone()).unwrap().ticket_id;
+    let pub_id = redeemer.core.redeem_ticket(ticket).unwrap();
+    let expected_pub_id = publisher.core.device_id().unwrap();
+    assert_eq!(pub_id, expected_pub_id);
+
+    let (pub_ev_peer, pub_ev_id, pub_ev_flag) =
+        wait_for(&publisher.rx, Duration::from_secs(20), "publisher TicketRedeemed", |e| match e {
+            CoreEvent::TicketRedeemed { peer_id, ticket_id, published, .. } => {
+                Some((peer_id.clone(), ticket_id.clone(), *published))
+            }
+            _ => None,
+        });
+    assert_eq!(pub_ev_peer, redeemer.core.device_id().unwrap());
+    assert_eq!(pub_ev_id, expected_id);
+    assert!(pub_ev_flag);
+
+    let (red_ev_peer, red_ev_id, red_ev_flag) =
+        wait_for(&redeemer.rx, Duration::from_secs(20), "redeemer TicketRedeemed", |e| match e {
+            CoreEvent::TicketRedeemed { peer_id, ticket_id, published, .. } => {
+                Some((peer_id.clone(), ticket_id.clone(), *published))
+            }
+            _ => None,
+        });
+    assert_eq!(red_ev_peer, pub_id);
+    assert_eq!(red_ev_id, expected_id);
+    assert!(!red_ev_flag);
+
+    let file = tmp.path().join("sample.bin");
+    write_random_file(&file, 64 * 1024, 0x11);
+    let paths = vec![file.to_string_lossy().to_string()];
+
+    publisher.core.send(pub_ev_peer.clone(), paths.clone()).unwrap();
+    let (rtid, offer_ticket_id) =
+        wait_for(&redeemer.rx, Duration::from_secs(20), "redeemer IncomingOffer", |e| match e {
+            CoreEvent::IncomingOffer { transfer_id, ticket_id, .. } => {
+                Some((transfer_id.clone(), ticket_id.clone()))
+            }
+            _ => None,
+        });
+    assert_eq!(offer_ticket_id.as_deref(), Some(expected_id.as_str()));
+    redeemer.core.respond_to_offer(rtid, vec![]).unwrap();
+
+    redeemer.core.send(pub_id.clone(), paths.clone()).unwrap();
+    let (ptid, pub_offer_ticket_id) =
+        wait_for(&publisher.rx, Duration::from_secs(20), "publisher IncomingOffer", |e| match e {
+            CoreEvent::IncomingOffer { transfer_id, ticket_id, .. } => {
+                Some((transfer_id.clone(), ticket_id.clone()))
+            }
+            _ => None,
+        });
+    assert_eq!(pub_offer_ticket_id, None);
+    publisher.core.respond_to_offer(ptid, vec![]).unwrap();
+
+    let lan_peer = publisher.core.connect_peer(redeemer.addr(), None).unwrap();
+    publisher.core.send(lan_peer, paths).unwrap();
+    let (ltid, lan_offer_ticket_id) =
+        wait_for(&redeemer.rx, Duration::from_secs(20), "LAN IncomingOffer", |e| match e {
+            CoreEvent::IncomingOffer { transfer_id, ticket_id, .. } => {
+                Some((transfer_id.clone(), ticket_id.clone()))
+            }
+            _ => None,
+        });
+    assert_eq!(lan_offer_ticket_id, None);
+    redeemer.core.respond_to_offer(ltid, vec![]).unwrap();
+}
+
 /// The real Worker, end to end. Start it with `npm run dev` (`cf dev --mode dev`) in `Worker/`, then:
 ///   WOOOSH_TEST_RENDEZVOUS=http://127.0.0.1:8787 cargo test --release --test integration \
 ///     -- --ignored --test-threads=1 internet_ticket_via_local_worker

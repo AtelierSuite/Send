@@ -154,7 +154,7 @@ final class RealCore: WoooshCore {
     }
 
     @discardableResult
-    func peerHint(forTicket ticket: String) -> PeerRef? {
+    func ticketHint(for ticket: String) -> TicketHint? {
         guard let info = try? WoooshCoreFFI.parseInternetTicket(ticket: ticket) else { return nil }
         let ref = PeerRef(
             id: info.deviceId,
@@ -164,11 +164,11 @@ final class RealCore: WoooshCore {
             publicKey: info.nodeId
         )
         peerInfo[info.deviceId] = ref
-        return ref
+        return TicketHint(peer: ref, ticketID: info.ticketId)
     }
 
     func redeemTicket(_ ticket: String) {
-        peerHint(forTicket: ticket)
+        ticketHint(for: ticket)
         let ffi = self.ffi
         Task.detached(priority: .userInitiated) {
             // Success arrives as TicketRedeemed: this path never pairs (§9.4).
@@ -265,7 +265,7 @@ final class RealCore: WoooshCore {
         case .pairingSas(let peerId, let code):
             emit(.pairingSAS(peer: peerRef(for: peerId), sixDigits: code))
 
-        case .ticketRedeemed(let peerId, let peerPubkey, let deviceName):
+        case .ticketRedeemed(let peerId, let peerPubkey, let deviceName, let ticketId, let published):
             let ref = PeerRef(
                 id: peerId,
                 displayName: deviceName.isEmpty ? L.t("peer_unnamed") : deviceName,
@@ -274,7 +274,7 @@ final class RealCore: WoooshCore {
                 publicKey: peerPubkey
             )
             peerInfo[peerId] = ref
-            emit(.ticketRedeemed(peer: ref))
+            emit(.ticketRedeemed(peer: ref, ticketID: ticketId, published: published))
 
         case .pairingResult(let peerId, let peerPubkey, let fingerprint,
                             let success, let message):
@@ -290,7 +290,7 @@ final class RealCore: WoooshCore {
                                 message: success ? nil : pairingFailureMessage(message)))
 
         case .incomingOffer(let transferId, let peerId, let peerPubkey, let fromName,
-                            let deviceType, let trusted, let fingerprint, let files, _):
+                            let deviceType, let trusted, let fingerprint, let files, _, let ticketId):
             let ref = PeerRef(
                 id: peerId,
                 displayName: fromName,
@@ -301,7 +301,7 @@ final class RealCore: WoooshCore {
             peerInfo[peerId] = ref
             let manifest = files.map(FileMeta.init(ffi:))
             emit(.incomingOffer(transferID: TransferID(raw: transferId), from: ref,
-                                trusted: trusted, manifest: manifest))
+                                trusted: trusted, manifest: manifest, ticketID: ticketId))
 
         case .transferStarted(let transferId, let peerId, let direction, let files, _):
             let manifest = files.map(FileMeta.init(ffi:))

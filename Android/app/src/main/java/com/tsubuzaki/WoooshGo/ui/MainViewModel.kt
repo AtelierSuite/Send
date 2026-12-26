@@ -18,6 +18,7 @@ import com.tsubuzaki.WoooshGo.settings.Visibility
 import com.tsubuzaki.WoooshGo.share.OutboxRepository
 import com.tsubuzaki.WoooshGo.transfer.OutgoingOffer
 import com.tsubuzaki.WoooshGo.transfer.TransferUi
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -161,14 +162,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Via the manager, not the core: it owns the in-progress state and the timeout. */
     fun pairWithQr(payload: String) = app.pairingManager.pairWithScannedCode(payload)
 
+    private val sendTicketGeneration = AtomicInteger(0)
+
     /** Throws rather than swallowing: a slow server must not look like a broken one. */
     suspend fun beginInternetTicket(): String {
+        val generation = sendTicketGeneration.incrementAndGet()
         // A redemption of the *previous* code must not fire this one's send.
         app.transferManager.clearTicketRedeemedPeer()
-        return app.core.beginInternetTicket()
+        val ticket = app.core.beginInternetTicket()
+        if (sendTicketGeneration.get() != generation) {
+            app.core.endInternetTicket()
+            return ticket
+        }
+        app.core.parseTicket(ticket)?.let {
+            app.transferManager.expectTicketRedemption(it.ticketId)
+        }
+        return ticket
     }
 
     fun endInternetTicket() {
+        sendTicketGeneration.incrementAndGet()
         app.core.endInternetTicket()
         app.transferManager.clearTicketRedeemedPeer()
         internetOutbox = emptyList()
@@ -177,13 +190,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var internetOutbox: List<Uri> = emptyList()
 
     fun stageInternetSend(uris: List<Uri>) {
+        sendTicketGeneration.incrementAndGet()
+        app.transferManager.clearTicketRedeemedPeer()
         internetOutbox = uris
     }
 
     val ticketRedeemedPeerId: StateFlow<String?> = app.transferManager.ticketRedeemedPeerId
-
-    /** Clearing the id stops a redemption *this* device made replaying as an outgoing send. */
-    fun ticketRedemptionHandled() = app.transferManager.clearTicketRedeemedPeer()
 
     /** The core refuses unless that peer really redeemed, so a stray call cannot leak files. */
     fun completeInternetSend(peerId: String) {

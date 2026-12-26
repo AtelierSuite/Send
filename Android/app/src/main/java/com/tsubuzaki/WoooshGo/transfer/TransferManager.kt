@@ -122,14 +122,32 @@ class TransferManager(
 
     private val requestedPeerNames = ConcurrentHashMap<TransferId, String>()
 
-    /** Each entry lets one offer through; never written to disk (PROTOCOL.md §9.4). */
-    private val ticketPeers = ConcurrentHashMap.newKeySet<String>()
+    private val expectedTicketOffers = ConcurrentHashMap.newKeySet<String>()
+    private val redeemedTicketPeers = ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var activeSendTicketId: String? = null
 
     private val _ticketRedeemedPeerId = MutableStateFlow<String?>(null)
     val ticketRedeemedPeerId: StateFlow<String?> = _ticketRedeemedPeerId.asStateFlow()
 
+    fun expectTicketOffer(ticketId: String) {
+        expectedTicketOffers.add(ticketId)
+    }
+
+    fun clearExpectedTicketOffer(ticketId: String) {
+        expectedTicketOffers.remove(ticketId)
+        redeemedTicketPeers.remove(ticketId)
+    }
+
+    fun expectTicketRedemption(ticketId: String) {
+        activeSendTicketId = ticketId
+        _ticketRedeemedPeerId.value = null
+    }
+
     /** A ticket is single-use; left set, the next send tab visit fires against a dead code. */
     fun clearTicketRedeemedPeer() {
+        activeSendTicketId = null
         _ticketRedeemedPeerId.value = null
     }
 
@@ -218,8 +236,6 @@ class TransferManager(
 
     /** The internet path: no mDNS row and no address to dial, only a DeviceID. */
     fun sendToPeerId(peerId: String, uris: List<Uri>) {
-        // The code was for this send, not for files coming back.
-        ticketPeers.remove(peerId)
         beginPending(peerId)
         scope.launch(Dispatchers.IO) {
             try {
@@ -337,8 +353,6 @@ class TransferManager(
             }
 
             is CoreEvent.TicketRedeemed -> {
-                // Lets the peer's offer skip a consent sheet already given by scanning.
-                ticketPeers.add(event.peer.id)
                 registry.onConnected(
                     peerId = event.peer.id,
                     displayName = event.peer.displayName,
@@ -346,11 +360,19 @@ class TransferManager(
                     // A pin may exist, but the ticket is what admitted this peer.
                     viaTicket = true,
                 )
-                _ticketRedeemedPeerId.value = event.peer.id
+                if (event.published) {
+                    if (activeSendTicketId == event.ticketId) {
+                        activeSendTicketId = null
+                        _ticketRedeemedPeerId.value = event.peer.id
+                    }
+                } else if (expectedTicketOffers.contains(event.ticketId)) {
+                    redeemedTicketPeers[event.ticketId] = event.peer.id
+                }
             }
 
             is CoreEvent.IncomingOffer -> {
-                val invited = ticketPeers.remove(event.from.id)
+                val invited = event.ticketId != null && expectedTicketOffers.remove(event.ticketId)
+                if (event.ticketId != null) redeemedTicketPeers.remove(event.ticketId)
                 // Pairing already is the consent (PROTOCOL.md §4), and prompting anyway
                 // trains the user to dismiss the unpaired sender's sheet too.
                 if (event.from.paired || invited) {
@@ -416,7 +438,12 @@ class TransferManager(
             )
 
             is CoreEvent.PeerDisconnected -> {
-                ticketPeers.remove(event.peerId)
+                redeemedTicketPeers.entries.removeIf { (ticketId, peerId) ->
+                    if (peerId == event.peerId) {
+                        expectedTicketOffers.remove(ticketId)
+                        true
+                    } else false
+                }
                 registry.onDisconnected(event.peerId)
             }
 

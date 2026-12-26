@@ -159,7 +159,6 @@ private fun AppRoot(viewModel: MainViewModel) {
             BackHandler { screen = Screen.MAIN }
             LaunchedEffect(Unit) {
                 viewModel.ticketRedeemed.collect {
-                    viewModel.ticketRedemptionHandled()
                     screen = Screen.MAIN
                 }
             }

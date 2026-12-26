@@ -24,7 +24,7 @@ struct SendOverInternetView: View {
             mint()
         }
         // A live capability, so it dies with the screen rather than lingering until expiry.
-        .onDisappear { if ticket != nil || minting { model.endInternetTicket() } }
+        .onDisappear { if recipientID == nil && (ticket != nil || minting || failed) { model.endInternetTicket() } }
         .onChange(of: model.ticketRedeemedPeerID) { _, peerID in
             guard let peerID, recipientID == nil else { return }
             recipientID = peerID

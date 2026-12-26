@@ -56,6 +56,8 @@ class WoooshApplication : Application() {
             core,
             trustStore,
             connectPeer = { transferManager.connect(it) },
+            onRedeemStarted = transferManager::expectTicketOffer,
+            onRedeemAbandoned = transferManager::clearExpectedTicketOffer,
         ) { internetEnabled }
     }
 

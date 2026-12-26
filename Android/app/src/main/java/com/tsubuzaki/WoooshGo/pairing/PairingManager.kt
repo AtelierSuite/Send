@@ -28,6 +28,8 @@ class PairingManager(
     private val trustStore: TrustStore,
     /** Dials a row the way a send does, so the SAS channel is pinned like any other. */
     private val connectPeer: suspend (Peer) -> String,
+    private val onRedeemStarted: (String) -> Unit = {},
+    private val onRedeemAbandoned: (String) -> Unit = {},
     /** A lambda, not a stored value: the setting changes while this manager lives. */
     private val internetEnabled: () -> Boolean = { true },
 ) {
@@ -70,9 +72,11 @@ class PairingManager(
     private val _ticketRedeemed = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val ticketRedeemed: SharedFlow<Unit> = _ticketRedeemed.asSharedFlow()
 
-    /** The ticket path settles on `TicketRedeemed`, never `PairingResult`. */
     @Volatile
-    private var attemptIsTicket = false
+    private var activeRedeemTicketId: String? = null
+
+    @Volatile
+    private var activeRedeemPeerId: String? = null
 
     private var watchdog: Job? = null
 
@@ -88,10 +92,19 @@ class PairingManager(
                     }
 
                     is CoreEvent.PairingResult -> {
+                        val isActiveSas = _pendingSas.value?.peer?.id == event.peerId
+                        if (!event.success && !isActiveSas && activeRedeemPeerId != null &&
+                            event.peerId.isNotEmpty() && activeRedeemPeerId != event.peerId
+                        ) {
+                            return@collect
+                        }
                         _pendingSas.value = null
+                        if (!event.success && isActiveSas && activeRedeemTicketId != null) {
+                            return@collect
+                        }
                         watchdog?.cancel()
+                        abandonRedeemAttempt()
                         if (event.success) {
-                            attemptIsTicket = false
                             // The core pinned it before emitting; re-read, do not guess.
                             val peers = trustStore.refreshNow()
                             val name = peers.firstOrNull { it.deviceId == event.peerId }
@@ -121,8 +134,11 @@ class PairingManager(
                     }
 
                     // No `PairingResult` arrives: the internet path never pairs.
-                    is CoreEvent.TicketRedeemed -> if (attemptIsTicket) {
-                        attemptIsTicket = false
+                    is CoreEvent.TicketRedeemed -> if (!event.published &&
+                        activeRedeemTicketId == event.ticketId
+                    ) {
+                        activeRedeemTicketId = null
+                        activeRedeemPeerId = null
                         watchdog?.cancel()
                         _attempt.value = null
                         // Guarded: the publisher gets this event too but must stay put.
@@ -211,6 +227,9 @@ class PairingManager(
             else -> {
                 Log.i(TAG, "redeemTicket: dialling ${info.deviceId}")
                 beginAttempt(name, TICKET_TIMEOUT_MS, isTicket = true)
+                activeRedeemTicketId = info.ticketId
+                activeRedeemPeerId = info.deviceId
+                onRedeemStarted(info.ticketId)
                 core.redeemTicket(payload)
             }
         }
@@ -259,7 +278,7 @@ class PairingManager(
     fun cancelAttempt() {
         val abandoned = _attempt.value ?: return
         Log.i(TAG, "pairing attempt with ${abandoned.deviceName} cancelled by the user")
-        attemptIsTicket = false
+        abandonRedeemAttempt()
         watchdog?.cancel()
         _attempt.value = null
     }
@@ -268,18 +287,26 @@ class PairingManager(
         if (_attempt.value?.state != AttemptState.CONNECTING) _attempt.value = null
     }
 
+    private fun abandonRedeemAttempt() {
+        val ticketId = activeRedeemTicketId
+        activeRedeemTicketId = null
+        activeRedeemPeerId = null
+        if (ticketId != null) onRedeemAbandoned(ticketId)
+    }
+
     private fun beginAttempt(
         deviceName: String,
         timeoutMs: Long = ATTEMPT_TIMEOUT_MS,
         isTicket: Boolean = false,
     ) {
-        attemptIsTicket = isTicket
+        abandonRedeemAttempt()
         watchdog?.cancel()
         _attempt.value = Attempt(deviceName, AttemptState.CONNECTING, isTicket = isTicket)
         watchdog = scope.launch {
             delay(timeoutMs)
             if (_attempt.value?.state == AttemptState.CONNECTING) {
                 Log.w(TAG, "pairing with $deviceName timed out in the shell after ${timeoutMs}ms")
+                abandonRedeemAttempt()
                 settle(
                     AttemptState.FAILED,
                     deviceName,
@@ -305,6 +332,7 @@ class PairingManager(
     }
 
     private fun failNow(deviceName: String, message: String, isTicket: Boolean = false) {
+        abandonRedeemAttempt()
         watchdog?.cancel()
         _attempt.value = Attempt(deviceName, AttemptState.FAILED, message, isTicket = isTicket)
     }

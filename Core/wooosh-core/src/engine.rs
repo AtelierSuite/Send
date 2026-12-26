@@ -81,19 +81,33 @@ struct RuntimeCfg {
     visibility: Visibility,
 }
 
+#[derive(Clone)]
+struct TicketAuth {
+    ticket_id: String,
+    published: bool,
+}
+
+struct PendingTicket {
+    token: PendingToken,
+    ticket_id: String,
+}
+
+struct PairWaiter {
+    tx: oneshot::Sender<bool>,
+    ticket_id: Option<String>,
+}
+
 pub struct Peer {
     pub conn: Conn,
     pub pubkey: [u8; 32],
     pub device_id: String,
     pub trusted: AtomicBool,
-    /// Redeemed ticket (§9.4): one session, never persisted. The only gate to
-    /// file data for an unpinned internet peer.
-    pub ticket_authorized: AtomicBool,
+    ticket_auth: Mutex<Option<TicketAuth>>,
     pub dn: Mutex<String>,
     /// Peer's HELLO `dt` (PROTOCOL.md §4.1), verbatim wire string.
     pub dt: Mutex<String>,
     /// Set while this device waits for a reply to a token it presented here.
-    pair_waiter: Mutex<Option<oneshot::Sender<bool>>>,
+    pair_waiter: Mutex<Option<PairWaiter>>,
     out_tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -108,6 +122,19 @@ impl Peer {
 
     fn fingerprint(&self) -> String {
         identity::fingerprint_phrase_for(&self.pubkey)
+    }
+
+    fn is_ticket_authorized(&self) -> bool {
+        self.ticket_auth.lock().unwrap().is_some()
+    }
+
+    fn redeemed_ticket_id(&self) -> Option<String> {
+        self.ticket_auth
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|auth| !auth.published)
+            .map(|auth| auth.ticket_id.clone())
     }
 }
 
@@ -411,7 +438,7 @@ struct Inner {
     /// Tests only: never take a direct path.
     force_relay: AtomicBool,
     admission: Admission,
-    ticket_pending: Mutex<Option<PendingToken>>,
+    ticket_pending: Mutex<Option<PendingTicket>>,
     /// The published ticket's session while it is still being set up.
     ticket_task: Mutex<Option<tokio::task::AbortHandle>>,
     local_addr: SocketAddr,
@@ -753,7 +780,7 @@ impl Engine {
             .await
             .map_err(|e| PairFailure::new(e, Some(key)))?;
 
-        self.redeem_pair_token(peer, qr.token, key).await
+        self.redeem_pair_token(peer, qr.token, key, None).await
     }
 
     /// §4.2 steps 3–4; LAN QR and internet tickets must never drift apart.
@@ -762,9 +789,10 @@ impl Engine {
         peer: Arc<Peer>,
         token: [u8; 32],
         key: [u8; 32],
+        ticket_id: Option<String>,
     ) -> Result<String, PairFailure> {
         let (tx, rx) = oneshot::channel();
-        *peer.pair_waiter.lock().unwrap() = Some(tx);
+        *peer.pair_waiter.lock().unwrap() = Some(PairWaiter { tx, ticket_id });
         peer.send_msg(Msg::PairRequest { token: Some(token.to_vec()) });
         // A rejecting peer's close discards the buffered PAIR_REJECT frame, so
         // race the two or a rejection reads as a timeout.
@@ -812,7 +840,10 @@ impl Engine {
         let room_id: [u8; 16] = rand::random();
         let room = RoomConn::open(&base, &room_id, Role::Pub, &self.inner.admission).await?;
         let (pending, token) = PendingToken::new();
-        *self.inner.ticket_pending.lock().unwrap() = Some(pending);
+        *self.inner.ticket_pending.lock().unwrap() = Some(PendingTicket {
+            token: pending,
+            ticket_id: hex::encode(room_id),
+        });
         let inner = self.inner.clone();
         let opts = inner.session_options(inet::TICKET_TTL);
         let task = tokio::spawn(async move {
@@ -942,7 +973,7 @@ impl Engine {
             return Err(PairFailure::new(WoooshError::KeyChanged, Some(key)));
         }
         let peer = self.inner.clone().run_connection(conn, true).await.map_err(fail)?;
-        self.redeem_pair_token(peer, t.token, key).await
+        self.redeem_pair_token(peer, t.token, key, Some(hex::encode(t.room))).await
     }
 
     pub async fn connect_peer(
@@ -1448,7 +1479,7 @@ impl Inner {
             pubkey,
             device_id: device_id.clone(),
             trusted: AtomicBool::new(trusted),
-            ticket_authorized: AtomicBool::new(false),
+            ticket_auth: Mutex::new(None),
             dn: Mutex::new(peer_dn.clone()),
             dt: Mutex::new(peer_dt.clone()),
             pair_waiter: Mutex::new(None),
@@ -1535,32 +1566,42 @@ impl Inner {
 
             Msg::PairRequest { token: Some(token) } => {
                 // A token only redeems on the transport it was issued for.
-                let ok = if peer.conn.is_internet() {
-                    let mut pending = self.ticket_pending.lock().unwrap();
-                    let ok = pending.as_mut().map(|p| p.redeem(&token)).unwrap_or(false);
-                    if ok {
-                        *pending = None;
-                    }
-                    ok
-                } else {
-                    let mut pending = self.qr_pending.lock().unwrap();
-                    let ok = pending.as_mut().map(|p| p.redeem(&token)).unwrap_or(false);
-                    if ok {
-                        *pending = None;
-                    }
-                    ok
-                };
-                if ok {
-                    if peer.conn.is_internet() {
-                        // §9.4: one session, nothing written to the trust store.
-                        peer.ticket_authorized.store(true, Ordering::SeqCst);
+                if peer.conn.is_internet() {
+                    let redeemed_id = {
+                        let mut pending = self.ticket_pending.lock().unwrap();
+                        if pending.as_mut().is_some_and(|p| p.token.redeem(&token)) {
+                            pending.take().map(|p| p.ticket_id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ticket_id) = redeemed_id {
+                        *peer.ticket_auth.lock().unwrap() = Some(TicketAuth {
+                            ticket_id: ticket_id.clone(),
+                            published: true,
+                        });
                         peer.send_msg(Msg::PairAccept);
                         self.emit(CoreEvent::TicketRedeemed {
                             peer_id: peer.device_id.clone(),
                             peer_pubkey: peer.pubkey.to_vec(),
                             device_name: peer.dn.lock().unwrap().clone(),
+                            ticket_id,
+                            published: true,
                         });
                     } else {
+                        peer.send_msg(Msg::PairReject);
+                        peer.conn.close(close_codes::TOKEN_INVALID, b"TOKEN_INVALID");
+                    }
+                } else {
+                    let ok = {
+                        let mut pending = self.qr_pending.lock().unwrap();
+                        let ok = pending.as_mut().map(|p| p.redeem(&token)).unwrap_or(false);
+                        if ok {
+                            *pending = None;
+                        }
+                        ok
+                    };
+                    if ok {
                         let dn = self.pin_peer(peer)?;
                         peer.send_msg(Msg::PairAccept);
                         self.emit(CoreEvent::PairingResult {
@@ -1570,10 +1611,10 @@ impl Inner {
                             success: true,
                             message: Some(dn),
                         });
+                    } else {
+                        peer.send_msg(Msg::PairReject);
+                        peer.conn.close(close_codes::TOKEN_INVALID, b"TOKEN_INVALID");
                     }
-                } else {
-                    peer.send_msg(Msg::PairReject);
-                    peer.conn.close(close_codes::TOKEN_INVALID, b"TOKEN_INVALID");
                 }
             }
             Msg::PairRequest { token: None } => {
@@ -1589,7 +1630,7 @@ impl Inner {
                 };
                 if !peer.conn.is_internet() {
                     let dn = self.pin_peer(peer)?;
-                    let _ = waiter.send(true);
+                    let _ = waiter.tx.send(true);
                     self.emit(CoreEvent::PairingResult {
                         peer_id: peer.device_id.clone(),
                         peer_pubkey: peer.pubkey.to_vec(),
@@ -1599,13 +1640,18 @@ impl Inner {
                     });
                     return Ok(());
                 }
-                // Symmetric with the publisher: one-shot, no trust written.
-                peer.ticket_authorized.store(true, Ordering::SeqCst);
-                let _ = waiter.send(true);
+                let ticket_id = waiter.ticket_id.unwrap_or_default();
+                *peer.ticket_auth.lock().unwrap() = Some(TicketAuth {
+                    ticket_id: ticket_id.clone(),
+                    published: false,
+                });
+                let _ = waiter.tx.send(true);
                 self.emit(CoreEvent::TicketRedeemed {
                     peer_id: peer.device_id.clone(),
                     peer_pubkey: peer.pubkey.to_vec(),
                     device_name: peer.dn.lock().unwrap().clone(),
+                    ticket_id,
+                    published: false,
                 });
             }
             Msg::PairConfirm => {
@@ -1625,8 +1671,8 @@ impl Inner {
             }
             Msg::PairReject => {
                 self.sas.lock().unwrap().remove(&peer.device_id);
-                if let Some(tx) = peer.pair_waiter.lock().unwrap().take() {
-                    let _ = tx.send(false);
+                if let Some(waiter) = peer.pair_waiter.lock().unwrap().take() {
+                    let _ = waiter.tx.send(false);
                 }
                 self.emit(CoreEvent::PairingResult {
                     peer_id: peer.device_id.clone(),
@@ -1640,7 +1686,7 @@ impl Inner {
             Msg::Offer { tid, files, .. } => {
                 let vis = self.cfg.lock().unwrap().visibility.clone();
                 // §9.4: `trusted` is false even for a legitimate transfer.
-                let invited = peer.ticket_authorized.load(Ordering::SeqCst);
+                let invited = peer.is_ticket_authorized();
                 if !trusted && !invited && !matches!(vis, Visibility::Everyone) {
                     peer.conn.close(close_codes::PAIRING_REQUIRED, b"PAIRING_REQUIRED");
                     return Ok(());
@@ -1988,6 +2034,7 @@ impl Inner {
             fingerprint: peer.fingerprint(),
             files: offered,
             total_bytes: total,
+            ticket_id: peer.redeemed_ticket_id(),
         });
         Ok(())
     }
@@ -2638,7 +2685,7 @@ impl Inner {
         // §9.4: the redeemed token is the gate, since `trusted` is false.
         // Without it, anyone who learned the endpoint id gets the files.
         if peer.conn.is_internet()
-            && !peer.ticket_authorized.load(Ordering::SeqCst)
+            && !peer.is_ticket_authorized()
             && !peer.trusted.load(Ordering::SeqCst)
         {
             return Err(WoooshError::Protocol(

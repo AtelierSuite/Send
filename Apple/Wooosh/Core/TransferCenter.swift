@@ -169,7 +169,7 @@ final class TransferCenter {
             // Owned by AppModel; listed so a new event cannot be swallowed here.
             break
 
-        case .incomingOffer(let tid, let from, let trusted, let manifest):
+        case .incomingOffer(let tid, let from, let trusted, let manifest, _):
             handleIncomingOffer(tid: tid, from: from, trusted: trusted, manifest: manifest)
         case .transferStarted(let tid, _, _, let manifest):
             handleTransferStarted(tid: tid, manifest: manifest)

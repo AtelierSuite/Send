@@ -115,6 +115,7 @@ pub struct TicketInfo {
     pub device_name: Option<String>,
     pub expires_unix: u64,
     pub expired: bool,
+    pub ticket_id: String,
 }
 
 /// Largest single file over a **relayed** internet connection (PROTOCOL.md
@@ -134,6 +135,7 @@ pub fn parse_internet_ticket(ticket: String) -> Result<TicketInfo, WoooshError> 
         device_name: t.dn.clone(),
         expires_unix: t.expires_unix,
         expired: t.is_expired(),
+        ticket_id: hex::encode(t.room),
     })
 }
 
@@ -219,6 +221,8 @@ pub enum CoreEvent {
         peer_id: String,
         peer_pubkey: Vec<u8>,
         device_name: String,
+        ticket_id: String,
+        published: bool,
     },
     /// `message` is the peer's device name on success, the reason on failure;
     /// `peer_pubkey` is the key that was (or would have been) pinned.
@@ -239,6 +243,7 @@ pub enum CoreEvent {
         fingerprint: String,
         files: Vec<OfferedFile>,
         total_bytes: u64,
+        ticket_id: Option<String>,
     },
     /// Bytes can now flow; carries the resolved manifest for progress UI.
     TransferStarted {

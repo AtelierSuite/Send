@@ -69,9 +69,8 @@ final class AppModel {
     var pairingPhase: PairingPhase = .idle
     var keyChangeWarning: KeyChangeWarning?
 
-    /// Peers whose ticket this device redeemed: their next offer needs no prompt (§9.4).
     @ObservationIgnored
-    private var ticketPeers: Set<String> = []
+    private var consentedTickets: [String: String] = [:]
 
     private(set) var ticketRedeemedPeerID: String?
 
@@ -82,13 +81,21 @@ final class AppModel {
     @ObservationIgnored
     private var internetOutbox: [URL] = []
 
+    @ObservationIgnored
+    private var activeSendTicketID: String?
+
+    @ObservationIgnored
+    private var sendTicketGeneration = 0
+
     /// Folder of copies behind each outgoing transfer, deleted when it ends.
     @ObservationIgnored
     private var sentCopies: [TransferID: URL] = [:]
 
-    /// Tells the redeeming side of a `ticketRedeemed` from the minting one.
     @ObservationIgnored
-    private var pairingIsTicket = false
+    private var activeRedeemTicketID: String?
+
+    @ObservationIgnored
+    private var activeRedeemPeerID: String?
 
     var lastSendError: String?
 
@@ -258,7 +265,7 @@ final class AppModel {
             registry.connected(peerID: peer.id, displayName: peer.displayName,
                                deviceType: peer.deviceType, trusted: trusted)
         case .peerDisconnected(let peerID):
-            ticketPeers.remove(peerID)
+            consentedTickets = consentedTickets.filter { $0.value != peerID }
             registry.disconnected(peerID: peerID)
         case .peerRoute(let peerID, let relayed):
             registry.setRelayed(relayed, peerID: peerID)
@@ -269,43 +276,56 @@ final class AppModel {
             if pairingPhase.isConnecting { pairingPhase = .idle }
             activeSAS = SASRequest(peer: peer, sixDigits: sixDigits, startedAt: .now)
         case .pairingResult(let peer, let success, let message):
+            let isActiveSAS = activeSAS?.peer.id == peer.id
+            if !success, !isActiveSAS, let expected = activeRedeemPeerID,
+               !peer.id.isEmpty, expected != peer.id {
+                return
+            }
+            if isActiveSAS {
+                activeSAS = nil
+                sasConfirming = false
+                if !success, activeRedeemTicketID != nil { return }
+            }
             pairingTimeoutTask?.cancel()
             pairingTimeoutTask = nil
             if success {
-                pairingIsTicket = false
+                activeRedeemTicketID = nil
+                activeRedeemPeerID = nil
                 // Runs even for an abandoned attempt: the pin is real either way.
                 trustStore.refresh()
                 registry.connected(peerID: peer.id, displayName: peer.displayName,
                                    deviceType: peer.deviceType, trusted: true)
                 pairingPhase = .success(peer)
             } else if pairingPhase != .idle {
+                activeRedeemTicketID = nil
+                activeRedeemPeerID = nil
                 pairingPhase = .failed(message ?? L.t("error_pairing_failed"))
             }
-            if activeSAS?.peer.id == peer.id {
-                activeSAS = nil
-                sasConfirming = false
-            }
-        case .ticketRedeemed(let peer):
+        case .ticketRedeemed(let peer, let ticketID, let published):
             // Not a pairing: session-only, and it dies with the connection.
             // `viaTicket`: an old pin would otherwise badge a row the ticket admitted.
             registry.connected(peerID: peer.id, displayName: peer.displayName,
                                deviceType: peer.deviceType, trusted: false,
                                viaTicket: true)
-            if pairingIsTicket {
-                pairingIsTicket = false
+            if !published {
+                guard activeRedeemTicketID == ticketID else { return }
+                activeRedeemTicketID = nil
+                activeRedeemPeerID = nil
                 pairingTimeoutTask?.cancel()
                 pairingTimeoutTask = nil
-                ticketPeers.insert(peer.id)
+                consentedTickets[ticketID] = peer.id
                 pairingPhase = .redeemed
-            } else if !internetOutbox.isEmpty {
+            } else if activeSendTicketID == ticketID, !internetOutbox.isEmpty {
+                activeSendTicketID = nil
                 ticketRedeemedPeerID = peer.id
             }
 
-        case .incomingOffer(let tid, let from, _, let manifest) where ticketPeers.contains(from.id):
-            // Scanning the code *was* the consent, for one transfer: forwarded consented, not trusted.
-            ticketPeers.remove(from.id)
+        case .incomingOffer(let tid, let from, let trusted, let manifest, let ticketID):
+            let consented = ticketID.flatMap { consentedTickets.removeValue(forKey: $0) } != nil
             transfers.handle(event: .incomingOffer(transferID: tid, from: from,
-                                                   trusted: true, manifest: manifest))
+                                                   trusted: trusted || consented,
+                                                   manifest: manifest,
+                                                   ticketID: ticketID))
 
         case .keyChanged(let peer, let expected, let presented):
             trustStore.markKeyChanged(deviceID: peer.id)
@@ -368,18 +388,31 @@ final class AppModel {
     }
 
     func redeemTicket(_ ticket: String) {
-        let name = core.peerHint(forTicket: ticket)?.displayName
-        beginPairingAttempt(peerName: name, timeout: Self.ticketTimeout)
-        pairingIsTicket = true
+        let hint = core.ticketHint(for: ticket)
+        beginPairingAttempt(peerName: hint?.peer.displayName, timeout: Self.ticketTimeout)
+        activeRedeemTicketID = hint?.ticketID
+        activeRedeemPeerID = hint?.peer.id
         core.redeemTicket(ticket)
     }
 
     /// Throws: silence would not distinguish a slow server from a broken one.
     func beginInternetTicket() async throws -> String {
-        try await core.beginInternetTicket()
+        sendTicketGeneration += 1
+        let generation = sendTicketGeneration
+        activeSendTicketID = nil
+        ticketRedeemedPeerID = nil
+        let ticket = try await core.beginInternetTicket()
+        guard generation == sendTicketGeneration else {
+            core.endInternetTicket()
+            return ticket
+        }
+        activeSendTicketID = core.ticketHint(for: ticket)?.ticketID
+        return ticket
     }
 
     func endInternetTicket() {
+        sendTicketGeneration += 1
+        activeSendTicketID = nil
         core.endInternetTicket()
         deleteFolder(of: internetOutbox)
         internetOutbox = []
@@ -387,6 +420,10 @@ final class AppModel {
     }
 
     func stageInternetSend(urls: [URL]) -> Bool {
+        sendTicketGeneration += 1
+        activeSendTicketID = nil
+        ticketRedeemedPeerID = nil
+        deleteFolder(of: internetOutbox)
         internetOutbox = stageOutgoing(urls: urls, securityScoped: true)
         return !internetOutbox.isEmpty
     }
@@ -397,6 +434,7 @@ final class AppModel {
         guard !internetOutbox.isEmpty else { return nil }
         let urls = internetOutbox
         internetOutbox = []
+        activeSendTicketID = nil
         ticketRedeemedPeerID = nil
         let peer = PeerRef(id: peerID,
                            displayName: registry.peer(forDeviceID: peerID)?.displayName
@@ -425,7 +463,8 @@ final class AppModel {
     }
 
     private func beginPairingAttempt(peerName: String?, timeout: Duration = AppModel.pairingTimeout) {
-        pairingIsTicket = false
+        activeRedeemTicketID = nil
+        activeRedeemPeerID = nil
         pairingGeneration += 1
         let generation = pairingGeneration
         pairingPhase = .connecting(peerName: peerName)
@@ -441,7 +480,8 @@ final class AppModel {
 
     /// The core's pairing call cannot be interrupted, so the attempt is disowned.
     func cancelPairing() {
-        pairingIsTicket = false
+        activeRedeemTicketID = nil
+        activeRedeemPeerID = nil
         pairingGeneration += 1
         pairingTimeoutTask?.cancel()
         pairingTimeoutTask = nil
@@ -451,7 +491,8 @@ final class AppModel {
     }
 
     func failPairing(_ message: String) {
-        pairingIsTicket = false
+        activeRedeemTicketID = nil
+        activeRedeemPeerID = nil
         pairingTimeoutTask?.cancel()
         pairingTimeoutTask = nil
         pairingPhase = .failed(message)

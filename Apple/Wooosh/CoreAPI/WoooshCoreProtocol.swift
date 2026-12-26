@@ -80,6 +80,11 @@ struct CoreConfig: Sendable {
     let trustStoreURL: URL
 }
 
+struct TicketHint: Sendable {
+    let peer: PeerRef
+    let ticketID: String
+}
+
 /// The single source of UI truth for pairing and transfers (DESIGN.md §4).
 enum CoreEvent: Sendable {
     /// How a peer never seen over mDNS enters the device list.
@@ -90,7 +95,7 @@ enum CoreEvent: Sendable {
     case peerRoute(peerID: String, relayed: Bool)
     case pairingSAS(peer: PeerRef, sixDigits: String)
     /// `trusted` is the core's verdict (pinned key present), not a guess.
-    case incomingOffer(transferID: TransferID, from: PeerRef, trusted: Bool, manifest: [FileMeta])
+    case incomingOffer(transferID: TransferID, from: PeerRef, trusted: Bool, manifest: [FileMeta], ticketID: String? = nil)
     case transferStarted(transferID: TransferID, peerID: String, outgoing: Bool, manifest: [FileMeta])
     case progress(transferID: TransferID, fileID: UInt32, bytes: Int64, totalBytes: Int64, rate: Double, eta: TimeInterval)
     /// Hash-verified in staging; the shell now routes and cleans up (DESIGN.md §6).
@@ -102,7 +107,7 @@ enum CoreEvent: Sendable {
     case keyChanged(peer: PeerRef, expectedPublicKey: Data, presentedPublicKey: Data?)
     case pairingResult(peer: PeerRef, success: Bool, message: String?)
     /// **Not a pairing**: nothing is pinned, and it dies with the connection.
-    case ticketRedeemed(peer: PeerRef)
+    case ticketRedeemed(peer: PeerRef, ticketID: String, published: Bool)
 }
 
 @MainActor
@@ -148,7 +153,7 @@ protocol WoooshCore: AnyObject {
     func redeemTicket(_ ticket: String)
 
     /// Names the device while the dial runs; nil for a non-Wooosh ticket.
-    func peerHint(forTicket ticket: String) -> PeerRef?
+    func ticketHint(for ticket: String) -> TicketHint?
 
     /// `nil` is this build's rendezvous service, `""` switches internet
     /// transfers off, and a URL points at a self-deployed Worker. Throws on a
