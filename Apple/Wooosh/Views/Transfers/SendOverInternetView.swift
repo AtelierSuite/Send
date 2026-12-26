@@ -10,7 +10,7 @@ struct SendOverInternetView: View {
     @State private var ticket: String?
     @State private var minting = false
     @State private var failed = false
-    @State private var sent = false
+    @State private var recipientID: String?
 
     var body: some View {
         content
@@ -26,8 +26,8 @@ struct SendOverInternetView: View {
         // A live capability, so it dies with the screen rather than lingering until expiry.
         .onDisappear { if ticket != nil || minting { model.endInternetTicket() } }
         .onChange(of: model.ticketRedeemedPeerID) { _, peerID in
-            guard let peerID, !sent else { return }
-            sent = true
+            guard let peerID, recipientID == nil else { return }
+            recipientID = peerID
             model.completeInternetSend(to: peerID)
         }
     }
@@ -37,11 +37,11 @@ struct SendOverInternetView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 16) {
-                    if sent {
+                    if let recipientID {
                         status(symbol: "checkmark.circle.fill", tint: .green,
                                title: L.t("internet_send_started_title"),
                                body: L.t("internet_send_started_body"))
-                        if model.isRelayed(peerID: model.ticketRedeemedPeerID) {
+                        if model.isRelayed(peerID: recipientID) {
                             Text(L.f("internet_relayed_limit", RelayLimit.text))
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
@@ -92,7 +92,7 @@ struct SendOverInternetView: View {
             .scrollBounceBehavior(.basedOnSize)
 
             SheetActions {
-                if sent {
+                if recipientID != nil {
                     DoneButton { dismiss() }
                 } else if ticket == nil {
                     Button(L.t("action_choose_files"), systemImage: "doc.badge.plus") {

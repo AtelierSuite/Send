@@ -20,6 +20,8 @@ enum PairingPhase: Equatable {
     /// `nil` name: the copy must stand alone, never splice a noun into a translation.
     case connecting(peerName: String?)
     case success(PeerRef)
+    /// A ticket was accepted: nothing was paired, and the files follow on their own.
+    case redeemed
     case failed(String)
 
     var isConnecting: Bool {
@@ -68,10 +70,7 @@ final class AppModel {
     var pairingPhase: PairingPhase = .idle
     var keyChangeWarning: KeyChangeWarning?
 
-    /// Read once via `takeRedeemedPeerID()`.
-    private(set) var redeemedPeerID: String?
-
-    /// Session-scoped and never on disk: the internet path never pairs (§9.4).
+    /// Peers whose ticket this device redeemed: their next offer needs no prompt (§9.4).
     @ObservationIgnored
     private var ticketPeers: Set<String> = []
 
@@ -84,7 +83,7 @@ final class AppModel {
     @ObservationIgnored
     private var internetOutbox: [URL] = []
 
-    /// Only the ticket path opens a send sheet on success.
+    /// Tells the redeeming side of a `ticketRedeemed` from the minting one.
     @ObservationIgnored
     private var pairingIsTicket = false
 
@@ -247,9 +246,8 @@ final class AppModel {
         }
     }
 
-    func isRelayed(peerID: String?) -> Bool {
-        guard let peerID else { return false }
-        return registry.peer(forCorePeerID: peerID)?.isRelayed ?? false
+    func isRelayed(peerID: String) -> Bool {
+        registry.peer(forCorePeerID: peerID)?.isRelayed ?? false
     }
 
     private func handle(event: CoreEvent) {
@@ -258,6 +256,7 @@ final class AppModel {
             registry.connected(peerID: peer.id, displayName: peer.displayName,
                                deviceType: peer.deviceType, trusted: trusted)
         case .peerDisconnected(let peerID):
+            ticketPeers.remove(peerID)
             registry.disconnected(peerID: peerID)
         case .peerRoute(let peerID, let relayed):
             registry.setRelayed(relayed, peerID: peerID)
@@ -271,7 +270,6 @@ final class AppModel {
             pairingTimeoutTask?.cancel()
             pairingTimeoutTask = nil
             if success {
-                if pairingIsTicket { redeemedPeerID = peer.id }
                 pairingIsTicket = false
                 // Runs even for an abandoned attempt: the pin is real either way.
                 trustStore.refresh()
@@ -287,18 +285,25 @@ final class AppModel {
             }
         case .ticketRedeemed(let peer):
             // Not a pairing: session-only, and it dies with the connection.
-            ticketPeers.insert(peer.id)
             // `viaTicket`: an old pin would otherwise badge a row the ticket admitted.
             registry.connected(peerID: peer.id, displayName: peer.displayName,
                                deviceType: peer.deviceType, trusted: false,
                                viaTicket: true)
-            ticketRedeemedPeerID = peer.id
+            if pairingIsTicket {
+                pairingIsTicket = false
+                pairingTimeoutTask?.cancel()
+                pairingTimeoutTask = nil
+                ticketPeers.insert(peer.id)
+                pairingPhase = .redeemed
+            } else if !internetOutbox.isEmpty {
+                ticketRedeemedPeerID = peer.id
+            }
 
-        case .incomingOffer(let tid, let from, let trusted, let manifest) where ticketPeers.contains(from.id):
-            // Scanning the code *was* the consent: forwarded consented, not trusted.
+        case .incomingOffer(let tid, let from, _, let manifest) where ticketPeers.contains(from.id):
+            // Scanning the code *was* the consent, for one transfer: forwarded consented, not trusted.
+            ticketPeers.remove(from.id)
             transfers.handle(event: .incomingOffer(transferID: tid, from: from,
                                                    trusted: true, manifest: manifest))
-            _ = trusted
 
         case .keyChanged(let peer, let expected, let presented):
             trustStore.markKeyChanged(deviceID: peer.id)
@@ -363,12 +368,6 @@ final class AppModel {
         beginPairingAttempt(peerName: name, timeout: Self.ticketTimeout)
         pairingIsTicket = true
         core.redeemTicket(ticket)
-    }
-
-    /// Reading clears: one redemption opens exactly one send sheet.
-    func takeRedeemedPeerID() -> String? {
-        defer { redeemedPeerID = nil }
-        return redeemedPeerID
     }
 
     /// Throws: silence would not distinguish a slow server from a broken one.
@@ -445,6 +444,7 @@ final class AppModel {
     }
 
     func failPairing(_ message: String) {
+        pairingIsTicket = false
         pairingTimeoutTask?.cancel()
         pairingTimeoutTask = nil
         pairingPhase = .failed(message)

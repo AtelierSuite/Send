@@ -36,6 +36,12 @@ struct PairDeviceView: View {
                     pairingProgress(peerName: peerName)
                 case .success(let peer):
                     pairingSuccess(peer)
+                case .redeemed:
+                    // Nothing was paired, so there is no result to show.
+                    Color.clear.onAppear {
+                        model.resetPairingPhase()
+                        dismiss()
+                    }
                 case .failed(let message):
                     pairingFailure(message)
                 case .idle:

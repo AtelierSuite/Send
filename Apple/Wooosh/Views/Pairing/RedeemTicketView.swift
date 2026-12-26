@@ -13,7 +13,7 @@ struct RedeemTicketView: View {
             switch model.pairingPhase {
             case .connecting(let peerName):
                 connecting(peerName: peerName)
-            case .success:
+            case .success, .redeemed:
                 // A hand-off, not a screen.
                 Color.clear.onAppear(perform: finish)
             case .failed(let message):
@@ -27,7 +27,6 @@ struct RedeemTicketView: View {
 
     /// Redeeming is the whole job: the sender then hands the files over on its own.
     private func finish() {
-        _ = model.takeRedeemedPeerID()
         model.resetPairingPhase()
         dismiss()
     }
