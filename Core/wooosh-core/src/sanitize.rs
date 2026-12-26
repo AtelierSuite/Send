@@ -33,7 +33,8 @@ impl std::fmt::Display for SanitizeError {
 }
 
 fn is_reserved_windows(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
+    // Windows ignores spaces before the dot too.
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
     WINDOWS_RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
 }
 
@@ -159,6 +160,7 @@ mod tests {
     fn name_rejects_windows_reserved() {
         assert_eq!(sanitize_name("CON"), Err(SanitizeError::ReservedName));
         assert_eq!(sanitize_name("con.txt"), Err(SanitizeError::ReservedName));
+        assert_eq!(sanitize_name("CON ."), Err(SanitizeError::ReservedName));
         assert_eq!(sanitize_name("Com1.tar.gz"), Err(SanitizeError::ReservedName));
         assert!(sanitize_name("console.txt").is_ok());
     }
