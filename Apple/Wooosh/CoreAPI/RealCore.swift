@@ -483,6 +483,7 @@ enum RelayLimit {
 }
 
 func coreErrorMessage(_ error: Error) -> String {
+    if let error = error as? AppModel.ConnectionError { return error.localizedDescription }
     guard let error = error as? WoooshCoreFFI.WoooshError else {
         return L.t("error_transfer_failed")
     }
