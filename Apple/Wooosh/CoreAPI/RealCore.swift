@@ -206,17 +206,25 @@ final class RealCore: WoooshCore {
         } catch {
             // A transfer row always appears, so fail through the event stream.
             let tid = TransferID(raw: UUID().uuidString)
-            let message = coreErrorMessage(error)
-            Task { [weak self] in
-                self?.emit(.transferError(transferID: tid, message: message, resumable: false))
-            }
+            emitFailure(tid, error)
             return tid
         }
     }
 
+    /// `transferErrorMessage` turns the core's text into copy, so this passes it on raw.
+    private func emitFailure(_ transferID: TransferID, _ error: Error) {
+        let message = (error as? WoooshCoreFFI.WoooshError).map(coreErrorText) ?? ""
+        emit(.transferError(transferID: transferID, message: message, resumable: false))
+    }
+
     func respondToOffer(transferID: TransferID, acceptedFileIDs: [UInt32]) {
-        perform("respondToOffer") {
-            try self.ffi.respondToOffer(transferId: transferID.raw, acceptedFileIds: acceptedFileIDs)
+        do {
+            try ffi.respondToOffer(transferId: transferID.raw, acceptedFileIds: acceptedFileIDs)
+        } catch {
+            logger.error("respondToOffer failed: \(coreErrorMessage(error))")
+            // The core keeps a failed offer open, so the sender would wait for an answer.
+            try? ffi.respondToOffer(transferId: transferID.raw, acceptedFileIds: [])
+            emitFailure(transferID, error)
         }
     }
 
@@ -538,6 +546,10 @@ func pairingFailureMessage(_ raw: String?) -> String {
 /// A thrown pairing call: the same mapping, from the error's own core text.
 func pairingFailureMessage(for error: Error) -> String {
     guard let error = error as? WoooshCoreFFI.WoooshError else { return coreErrorMessage(error) }
+    return pairingFailureMessage(coreErrorText(error))
+}
+
+private func coreErrorText(_ error: WoooshCoreFFI.WoooshError) -> String {
     // `localizedDescription` is UniFFI's `String(reflecting:)`, which wraps the text in the case name.
     switch error {
     case .NotStarted(let message), .AlreadyStarted(let message), .Io(let message),
@@ -548,7 +560,7 @@ func pairingFailureMessage(for error: Error) -> String {
          .InvalidArgument(let message), .RelayFileTooLarge(let message),
          .RelayUnavailable(let message), .RendezvousQuota(let message),
          .RendezvousUnavailable(let message), .RendezvousRetry(let message):
-        return pairingFailureMessage(message)
+        return message
     }
 }
 
@@ -564,5 +576,11 @@ func transferErrorMessage(_ raw: String) -> String {
     }
     if text.contains("cancel") { return L.t("transfer_state_cancelled") }
     if text.contains("timed out") || text.contains("timeout") { return L.t("error_no_answer") }
+    if text.contains("pairing_required") { return L.t("error_pairing_required") }
+    if text.contains("version_mismatch") { return L.t("error_version_mismatch") }
+    if text.contains("key_changed") { return L.t("error_key_changed") }
+    if text.hasPrefix("i/o error") { return L.t("error_io") }
+    if text.hasPrefix("unknown transfer") { return L.t("error_unknown_transfer") }
+    if text.hasPrefix("unknown peer") { return L.t("error_unknown_peer") }
     return L.t("error_transfer_failed")
 }

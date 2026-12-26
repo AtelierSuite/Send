@@ -202,7 +202,10 @@ final class TransferCenter {
             updateKeepAwake()
             maybeNotifyReceived(transfer)
         case .transferError(let tid, let message, let resumable):
-            guard let transfer = transfer(for: tid) else { return }
+            let pending = pendingOffer?.id == tid ? pendingOffer : nil
+            guard let transfer = transfer(for: tid) ?? pending else { return }
+            // Withdrawn before an answer: its sheet stays up to say why.
+            if pending != nil { pendingOffer = nil }
             // The core's wording is an internal token; map it to real copy.
             transfer.state = .failed(message: transferErrorMessage(message), resumable: resumable)
             updateKeepAwake()
