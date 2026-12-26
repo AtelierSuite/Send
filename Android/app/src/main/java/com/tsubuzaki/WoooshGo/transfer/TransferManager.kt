@@ -62,6 +62,7 @@ data class TransferUi(
     val etaSeconds: Long = -1,
     val status: TransferStatus = TransferStatus.RUNNING,
     val message: String? = null,
+    val resumable: Boolean = false,
     /** Reported by the core on TransferDone; 0 while running. */
     val durationMs: Long = 0,
 ) {
@@ -121,6 +122,8 @@ class TransferManager(
     val errors: SharedFlow<String> = _errors.asSharedFlow()
 
     private val requestedPeerNames = ConcurrentHashMap<TransferId, String>()
+
+    private val dismissedTransfers = ConcurrentHashMap.newKeySet<TransferId>()
 
     private val expectedTicketOffers = ConcurrentHashMap.newKeySet<String>()
     private val redeemedTicketPeers = ConcurrentHashMap<String, String>()
@@ -319,8 +322,18 @@ class TransferManager(
     }
 
     fun dismiss(transferId: TransferId) {
+        val dismissed = _transfers.value.firstOrNull {
+            it.id == transferId && it.status != TransferStatus.RUNNING
+        } ?: return
         _transfers.update { list ->
             list.filterNot { it.id == transferId && it.status != TransferStatus.RUNNING }
+        }
+        if (dismissed.direction == TransferDirection.SEND &&
+            dismissed.status == TransferStatus.FAILED &&
+            dismissed.resumable
+        ) {
+            dismissedTransfers.add(transferId)
+            core.cancel(transferId)
         }
     }
 
@@ -419,10 +432,15 @@ class TransferManager(
                 var known = false
                 updateTransfer(event.transferId) { transfer ->
                     known = true
-                    transfer.copy(status = TransferStatus.FAILED, message = event.message)
+                    transfer.copy(
+                        status = TransferStatus.FAILED,
+                        message = event.message,
+                        resumable = event.resumable,
+                    )
                 }
+                val wasDismissed = dismissedTransfers.remove(event.transferId)
                 // Failures before TransferStarted have no card to update.
-                if (!known) scope.launch {
+                if (!known && !wasDismissed) scope.launch {
                     _errors.emit(
                         transferErrorMessage(context, event.message)
                     )

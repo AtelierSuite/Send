@@ -14,7 +14,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -60,6 +62,7 @@ class RealCore(
 
     /** Folders holding only this app's copies of what is being sent. */
     private val sendCopies = ConcurrentHashMap<TransferId, Set<File>>()
+    private val copyExpiryJobs = ConcurrentHashMap<TransferId, Job>()
 
     @Volatile
     private var started = false
@@ -82,8 +85,13 @@ class RealCore(
                     } ?: return
                     if (mapped !is CoreEvent.Progress) Log.i(TAG, "event: $mapped")
                     when (mapped) {
+                        is CoreEvent.TransferStarted -> cancelCopyExpiry(mapped.transferId)
                         is CoreEvent.TransferDone -> deleteCopies(mapped.transferId)
-                        is CoreEvent.TransferError -> deleteCopies(mapped.transferId)
+                        is CoreEvent.TransferError -> if (mapped.resumable) {
+                            scheduleCopyExpiry(mapped.transferId)
+                        } else {
+                            deleteCopies(mapped.transferId)
+                        }
                         else -> Unit
                     }
                     if (trySend(mapped).isFailure) {
@@ -138,6 +146,8 @@ class RealCore(
     override fun stop() {
         if (!started) return
         started = false
+        copyExpiryJobs.values.forEach { it.cancel() }
+        copyExpiryJobs.clear()
         runCatching { ffi.stop() }.onFailure { Log.w(TAG, "core stop failed", it) }
     }
 
@@ -344,7 +354,21 @@ class RealCore(
             SentFiles(transferId, paths.size)
         }
 
+    private fun scheduleCopyExpiry(transferId: TransferId) {
+        if (!sendCopies.containsKey(transferId)) return
+        val job = scope.launch {
+            delay(RESUMABLE_COPY_RETENTION_MS)
+            deleteCopies(transferId)
+        }
+        copyExpiryJobs.put(transferId, job)?.cancel()
+    }
+
+    private fun cancelCopyExpiry(transferId: TransferId) {
+        copyExpiryJobs.remove(transferId)?.cancel()
+    }
+
     private fun deleteCopies(transferId: TransferId) {
+        copyExpiryJobs.remove(transferId)?.cancel()
         val folders = sendCopies.remove(transferId) ?: return
         scope.launch(Dispatchers.IO) { folders.forEach { it.deleteRecursively() } }
     }
@@ -364,7 +388,10 @@ class RealCore(
     override fun cancel(transferId: TransferId) {
         scope.launch(Dispatchers.IO) {
             runCatching { ffi.cancel(transferId, null) }
-                .onFailure { Log.w(TAG, "cancel failed", it) }
+                .onFailure {
+                    Log.w(TAG, "cancel failed", it)
+                    deleteCopies(transferId)
+                }
         }
     }
 
@@ -605,5 +632,6 @@ class RealCore(
         const val EVENT_BUFFER = 2048
         const val START_TIMEOUT_SECONDS = 15L
         const val PUBKEY_SIZE_BYTES = 32
+        const val RESUMABLE_COPY_RETENTION_MS = 3_600_000L
     }
 }

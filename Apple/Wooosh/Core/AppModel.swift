@@ -92,6 +92,9 @@ final class AppModel {
     private var sentCopies: [TransferID: URL] = [:]
 
     @ObservationIgnored
+    private var sentCopyExpiryTasks: [TransferID: Task<Void, Never>] = [:]
+
+    @ObservationIgnored
     private var activeRedeemTicketID: String?
 
     @ObservationIgnored
@@ -118,6 +121,9 @@ final class AppModel {
 
     /// ~30 s hole punching plus a 20 s PAIR_ACCEPT wait exceeds the LAN budget.
     static let ticketTimeout: Duration = .seconds(75)
+
+    /// Kept so a resumable send can retry, then cleaned up if it never does.
+    static let resumableCopyRetention: Duration = .seconds(3600)
     @ObservationIgnored
     private let logger = Logger(subsystem: "com.tsubuzaki.Wooosh", category: "app")
 
@@ -214,6 +220,8 @@ final class AppModel {
     func shutdown() {
         eventPumpTask?.cancel()
         eventPumpTask = nil
+        sentCopyExpiryTasks.values.forEach { $0.cancel() }
+        sentCopyExpiryTasks.removeAll()
         discovery?.stopAdvertising()
         discovery?.stopBrowsing()
         core.stop()
@@ -335,6 +343,7 @@ final class AppModel {
                 presentedFingerprint: presented.flatMap { core.fingerprintPhrase(forPublicKey: $0) }
             )
         case .transferStarted(let tid, let peerID, _, _):
+            sentCopyExpiryTasks.removeValue(forKey: tid)?.cancel()
             // `transferDone` does not name its peer; ticket rows need to know.
             transferPeerIDs[tid] = peerID
             transfers.handle(event: event)
@@ -344,9 +353,13 @@ final class AppModel {
             deleteCopies(of: tid)
             transfers.handle(event: event)
 
-        case .transferError(let tid, _, _):
+        case .transferError(let tid, _, let resumable):
             endTicketSession(transferID: tid)
-            deleteCopies(of: tid)
+            if resumable {
+                scheduleCopyExpiry(of: tid)
+            } else {
+                deleteCopies(of: tid)
+            }
             transfers.handle(event: event)
 
         default:
@@ -659,7 +672,18 @@ final class AppModel {
         try? FileManager.default.removeItem(at: folder)
     }
 
+    private func scheduleCopyExpiry(of transferID: TransferID) {
+        guard sentCopies[transferID] != nil else { return }
+        sentCopyExpiryTasks.removeValue(forKey: transferID)?.cancel()
+        sentCopyExpiryTasks[transferID] = Task { [weak self] in
+            try? await Task.sleep(for: Self.resumableCopyRetention)
+            guard !Task.isCancelled, let self else { return }
+            self.deleteCopies(of: transferID)
+        }
+    }
+
     private func deleteCopies(of transferID: TransferID) {
+        sentCopyExpiryTasks.removeValue(forKey: transferID)?.cancel()
         guard let folder = sentCopies.removeValue(forKey: transferID) else { return }
         try? FileManager.default.removeItem(at: folder)
     }
