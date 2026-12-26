@@ -122,7 +122,7 @@ class TransferManager(
 
     private val requestedPeerNames = ConcurrentHashMap<TransferId, String>()
 
-    /** Never written to disk: the internet path does not pair (PROTOCOL.md §9.4). */
+    /** Each entry lets one offer through; never written to disk (PROTOCOL.md §9.4). */
     private val ticketPeers = ConcurrentHashMap.newKeySet<String>()
 
     private val _ticketRedeemedPeerId = MutableStateFlow<String?>(null)
@@ -208,6 +208,8 @@ class TransferManager(
 
     /** The internet path: no mDNS row and no address to dial, only a DeviceID. */
     fun sendToPeerId(peerId: String, uris: List<Uri>) {
+        // The code was for this send, not for files coming back.
+        ticketPeers.remove(peerId)
         beginPending(peerId)
         scope.launch(Dispatchers.IO) {
             try {
@@ -334,14 +336,16 @@ class TransferManager(
                 _ticketRedeemedPeerId.value = event.peer.id
             }
 
-            is CoreEvent.IncomingOffer ->
+            is CoreEvent.IncomingOffer -> {
+                val invited = ticketPeers.remove(event.from.id)
                 // Pairing already is the consent (PROTOCOL.md §4), and prompting anyway
                 // trains the user to dismiss the unpaired sender's sheet too.
-                if (event.from.paired || event.from.id in ticketPeers) {
+                if (event.from.paired || invited) {
                     autoAccept(event)
                 } else {
                     _pendingOffer.value = event
                 }
+            }
 
             is CoreEvent.Progress -> updateTransfer(event.transferId) { transfer ->
                 transfer.copy(
@@ -397,7 +401,10 @@ class TransferManager(
                 deviceType = event.peer.deviceType,
             )
 
-            is CoreEvent.PeerDisconnected -> registry.onDisconnected(event.peerId)
+            is CoreEvent.PeerDisconnected -> {
+                ticketPeers.remove(event.peerId)
+                registry.onDisconnected(event.peerId)
+            }
 
             is CoreEvent.PeerRoute -> registry.onRoute(event.peerId, event.relayed)
 
