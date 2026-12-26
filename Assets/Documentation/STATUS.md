@@ -54,6 +54,9 @@ Identity is unified: one Ed25519 keypair per install, held by the core, stored t
 22. **The pairing QR listed only the default-route address.** On Wi-Fi without internet the default route is cellular, so the QR offered nothing the scanner could reach. It now lists every usable interface of the bound family, LAN first, capped at six.
 23. **Shells could dial IPv6 at an IPv4-only core.** Every core binds `0.0.0.0`, but the Apple resolver returned on the first callback, often AAAA (link-local included), and Android fell back to global IPv6. Both now resolve IPv4 only.
 24. **Incoming offers and SAS codes never appeared under an open sheet** (Apple). They were sibling `.sheet`s on the device list, and a presenter shows one sheet at a time, so the other device waited out its timeout. Confirmed in the simulator: an offer sent while Pair a Device was open was invisible before and shows on top now.
+25. **Receiving by code never finished on Apple.** `ticketRedeemed` left the pairing phase at connecting, so the 75 s watchdog reported a failure for a transfer that had worked. Redeeming now closes the screen, and one code covers one transfer on both mobile shells.
+26. **Copies of sent files were kept forever** (Apple, Android). Each send's copies are deleted when its transfer ends, and leftovers at the next launch.
+27. **An offer that could not be accepted left both sides waiting** (Apple, Android). The shell now declines it and says why.
 
 ## Repository conventions
 
@@ -63,7 +66,7 @@ Identity is unified: one Ed25519 keypair per install, held by the core, stored t
 - Shells never reimplement core crypto: use the exported `fingerprint_phrase_for` / `device_id_for`.
 - No mock or fake-data implementations remain. `RealCore` is the only implementation on both platforms; the debug harnesses were removed once the real core was verified on device.
 - The one exception is `ScreenshotStage.swift` (Apple, `#if DEBUG` only): launched with `-ScreenshotStage`, the app skips discovery and stages sample devices for the App Store screenshots (`Assets/App Store/capture.sh`). Release builds do not contain it.
-- 225 strings across 14 locales, one glossary shared by both shells.
+- About 190 strings across 14 locales, one glossary shared by both shells.
 - The Android QR scanner is composed in-app (`QrScanner.kt`), not ZXing's `CaptureActivity`. Detection must happen with the app's own UI on screen, or no alert can be shown during the handover.
 
 ## What is left
