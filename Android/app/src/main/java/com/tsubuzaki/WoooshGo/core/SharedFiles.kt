@@ -1,9 +1,16 @@
 package com.tsubuzaki.WoooshGo.core
 
 import android.content.ContentResolver
+import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.File
+
+/** Copies of picked files. App-private, not cache: the system must not clear it mid-transfer. */
+internal fun outboxRoot(context: Context) = File(context.filesDir, "outbox")
+
+/** Files another app shared, waiting for a device to be chosen. */
+internal fun shareStagingRoot(context: Context) = File(context.cacheDir, "share_staging")
 
 /** The name comes from another app or device, so it must never act as a path (PROTOCOL.md §5). */
 internal fun safeFileName(name: String, fallback: String): String {

@@ -58,6 +58,9 @@ class RealCore(
 
     private val peerCache = ConcurrentHashMap<String, PeerRef>()
 
+    /** Folders holding only this app's copies of what is being sent. */
+    private val sendCopies = ConcurrentHashMap<TransferId, Set<File>>()
+
     @Volatile
     private var started = false
 
@@ -78,6 +81,11 @@ class RealCore(
                         null
                     } ?: return
                     if (mapped !is CoreEvent.Progress) Log.i(TAG, "event: $mapped")
+                    when (mapped) {
+                        is CoreEvent.TransferDone -> deleteCopies(mapped.transferId)
+                        is CoreEvent.TransferError -> deleteCopies(mapped.transferId)
+                        else -> Unit
+                    }
                     if (trySend(mapped).isFailure) {
                         Log.w(TAG, "dropped core event (buffer full): $mapped")
                     }
@@ -313,17 +321,32 @@ class RealCore(
             }
         }
 
-    override suspend fun send(peerId: String, uris: List<Uri>): TransferId =
+    override suspend fun send(peerId: String, uris: List<Uri>): SentFiles =
         withContext(Dispatchers.IO) {
             // The core cannot read a ContentResolver, so content:// URIs are copied first.
-            val paths = materialise(uris)
-            if (paths.isEmpty()) throw CoreException(appContext.getString(R.string.error_files_unreadable))
-            try {
+            val outbox = File(outboxRoot(appContext), UUID.randomUUID().toString())
+            val paths = materialise(uris, outbox)
+            if (paths.isEmpty()) {
+                outbox.deleteRecursively()
+                throw CoreException(appContext.getString(R.string.error_files_unreadable))
+            }
+            val transferId = try {
                 ffi.send(peerId, paths)
             } catch (e: Throwable) {
+                outbox.deleteRecursively()
                 throw CoreException(userMessage(e), e)
             }
+            val shareStaging = shareStagingRoot(appContext)
+            sendCopies[transferId] = paths.mapNotNull { File(it).parentFile }
+                .filter { it == outbox || it.parentFile == shareStaging }
+                .toSet()
+            SentFiles(transferId, paths.size)
         }
+
+    private fun deleteCopies(transferId: TransferId) {
+        val folders = sendCopies.remove(transferId) ?: return
+        scope.launch(Dispatchers.IO) { folders.forEach { it.deleteRecursively() } }
+    }
 
     override fun respondToOffer(transferId: TransferId, acceptedFileIds: List<FileId>) {
         scope.launch(Dispatchers.IO) {
@@ -346,23 +369,19 @@ class RealCore(
     }
 
     /** file:// items are used in place; content:// is copied. */
-    private fun materialise(uris: List<Uri>): List<String> {
-        if (uris.isEmpty()) return emptyList()
-        val outbox = File(appContext.filesDir, "outbox/${UUID.randomUUID()}")
-        return uris.mapNotNull { uri ->
-            when (uri.scheme) {
-                "file", null -> uri.path?.takeIf { File(it).isFile }
-                else -> runCatching {
-                    if (!outbox.isDirectory) outbox.mkdirs()
-                    val target = uniqueIn(outbox, appContext.contentResolver.displayNameOf(uri))
-                    appContext.contentResolver.openInputStream(uri)?.use { input ->
-                        target.outputStream().use { input.copyTo(it) }
-                    } ?: return@runCatching null
-                    target.absolutePath
-                }.getOrElse {
-                    Log.w(TAG, "could not stage $uri for sending", it)
-                    null
-                }
+    private fun materialise(uris: List<Uri>, outbox: File): List<String> = uris.mapNotNull { uri ->
+        when (uri.scheme) {
+            "file", null -> uri.path?.takeIf { File(it).isFile }
+            else -> runCatching {
+                if (!outbox.isDirectory) outbox.mkdirs()
+                val target = uniqueIn(outbox, appContext.contentResolver.displayNameOf(uri))
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    target.outputStream().use { input.copyTo(it) }
+                } ?: return@runCatching null
+                target.absolutePath
+            }.getOrElse {
+                Log.w(TAG, "could not stage $uri for sending", it)
+                null
             }
         }
     }

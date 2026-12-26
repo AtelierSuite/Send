@@ -6,6 +6,8 @@ import com.tsubuzaki.WoooshGo.core.CoreConfig
 import com.tsubuzaki.WoooshGo.core.CoreVisibility
 import com.tsubuzaki.WoooshGo.core.RealCore
 import com.tsubuzaki.WoooshGo.core.WoooshCore
+import com.tsubuzaki.WoooshGo.core.outboxRoot
+import com.tsubuzaki.WoooshGo.core.shareStagingRoot
 import com.tsubuzaki.WoooshGo.discovery.DiscoveryController
 import com.tsubuzaki.WoooshGo.identity.IdentityManager
 import com.tsubuzaki.WoooshGo.pairing.PairingManager
@@ -72,6 +74,11 @@ class WoooshApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+
+        // Listed before any activity runs, so a share staged from now on is never among them.
+        val leftovers = listOf(outboxRoot(this), shareStagingRoot(this))
+            .flatMap { it.listFiles().orEmpty().asList() }
+        appScope.launch(Dispatchers.IO) { leftovers.forEach { it.deleteRecursively() } }
 
         appScope.launch(Dispatchers.IO) {
             val settings = settingsRepository.settings.first()

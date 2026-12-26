@@ -25,6 +25,7 @@ import androidx.lifecycle.lifecycleScope
 import com.tsubuzaki.WoooshGo.MainActivity
 import com.tsubuzaki.WoooshGo.R
 import com.tsubuzaki.WoooshGo.core.displayNameOf
+import com.tsubuzaki.WoooshGo.core.shareStagingRoot
 import com.tsubuzaki.WoooshGo.core.uniqueIn
 import com.tsubuzaki.WoooshGo.WoooshApplication
 import com.tsubuzaki.WoooshGo.ui.theme.WoooshTheme
@@ -118,7 +119,7 @@ class ShareTargetActivity : ComponentActivity() {
     }
 
     private fun stageAll(uris: List<Uri>): List<Uri> {
-        val stagingRoot = File(cacheDir, "share_staging/${UUID.randomUUID()}").apply { mkdirs() }
+        val stagingRoot = File(shareStagingRoot(this), UUID.randomUUID().toString()).apply { mkdirs() }
         val staged = uris.mapNotNull { uri ->
             runCatching {
                 val target = uniqueIn(stagingRoot, contentResolver.displayNameOf(uri))

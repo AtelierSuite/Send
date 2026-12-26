@@ -183,7 +183,7 @@ class TransferManager(
             try {
                 val peerId = connect(peer, onlyTo)
                 persistReadGrants(uris)
-                val transferId = core.send(peerId, uris)
+                val (transferId, fileCount) = core.send(peerId, uris)
                 requestedPeerNames[transferId] = peer.displayName
                 // DECISION can take two minutes; the service must survive that wait.
                 beginPending(transferId)
@@ -194,7 +194,7 @@ class TransferManager(
                         transferId = transferId,
                         peerName = peer.displayName,
                         peerIsPaired = paired,
-                        fileCount = uris.size,
+                        fileCount = fileCount,
                     )
                 }
             } catch (t: Throwable) {
@@ -214,7 +214,7 @@ class TransferManager(
         scope.launch(Dispatchers.IO) {
             try {
                 persistReadGrants(uris)
-                val transferId = core.send(peerId, uris)
+                val (transferId, fileCount) = core.send(peerId, uris)
                 requestedPeerNames[transferId] = registry.peers.value
                     .firstOrNull { it.peerId == peerId }?.displayName
                     ?: context.getString(R.string.peer_unnamed)
@@ -225,7 +225,7 @@ class TransferManager(
                         peerName = requestedPeerNames[transferId].orEmpty(),
                         // The receiver consented by scanning, so no fingerprint is shown.
                         peerIsPaired = true,
-                        fileCount = uris.size,
+                        fileCount = fileCount,
                     )
                 }
             } catch (t: Throwable) {

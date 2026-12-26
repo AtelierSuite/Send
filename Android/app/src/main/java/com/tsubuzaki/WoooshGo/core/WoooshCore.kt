@@ -97,6 +97,9 @@ data class TrustedPeerInfo(
     }
 }
 
+/** [fileCount] is lower than the number picked when some could not be read. */
+data class SentFiles(val transferId: TransferId, val fileCount: Int)
+
 data class FileMeta(
     val id: FileId,
     val name: String,
@@ -274,7 +277,7 @@ interface WoooshCore {
     /** Null [expectedPublicKey] leaves the first reconnect to a new address unpinned. */
     suspend fun connectPeer(addr: String, expectedPublicKey: ByteArray? = null): String
 
-    suspend fun send(peerId: String, uris: List<Uri>): TransferId
+    suspend fun send(peerId: String, uris: List<Uri>): SentFiles
 
     /** Empty [acceptedFileIds] declines the whole offer. */
     fun respondToOffer(transferId: TransferId, acceptedFileIds: List<FileId>)
