@@ -36,4 +36,16 @@ enum AppGroup {
         guard let dir = batchDirectory(id: id) else { return }
         try? FileManager.default.removeItem(at: dir)
     }
+
+    /// The age limit spares a batch the share extension is still handing over.
+    static func removeBatches(olderThan cutoff: Date, except keptID: String?) {
+        guard let batchesDirectory,
+              let batches = try? FileManager.default.contentsOfDirectory(
+                at: batchesDirectory, includingPropertiesForKeys: [.creationDateKey]) else { return }
+        for batch in batches where batch.lastPathComponent != keptID {
+            guard let created = try? batch.resourceValues(forKeys: [.creationDateKey]).creationDate,
+                  created < cutoff else { continue }
+            try? FileManager.default.removeItem(at: batch)
+        }
+    }
 }

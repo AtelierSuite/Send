@@ -83,6 +83,10 @@ final class AppModel {
     @ObservationIgnored
     private var internetOutbox: [URL] = []
 
+    /// Folder of copies behind each outgoing transfer, deleted when it ends.
+    @ObservationIgnored
+    private var sentCopies: [TransferID: URL] = [:]
+
     /// Tells the redeeming side of a `ticketRedeemed` from the minting one.
     @ObservationIgnored
     private var pairingIsTicket = false
@@ -179,6 +183,7 @@ final class AppModel {
 
     func start() async {
         guard discovery == nil else { return }
+        deleteLeftoverCopies()
         await startCore()
         #if DEBUG
         if let stage = ScreenshotStage.current {
@@ -319,10 +324,12 @@ final class AppModel {
 
         case .transferDone(let tid, _):
             endTicketSession(transferID: tid)
+            deleteCopies(of: tid)
             transfers.handle(event: event)
 
         case .transferError(let tid, _, _):
             endTicketSession(transferID: tid)
+            deleteCopies(of: tid)
             transfers.handle(event: event)
 
         default:
@@ -377,6 +384,7 @@ final class AppModel {
 
     func endInternetTicket() {
         core.endInternetTicket()
+        deleteFolder(of: internetOutbox)
         internetOutbox = []
         ticketRedeemedPeerID = nil
     }
@@ -398,7 +406,9 @@ final class AppModel {
                                ?? L.t("peer_unnamed"),
                            deviceType: nil, fingerprint: "")
         // `paired: false` is the truth: accept-once, with nothing pinned.
-        return transfers.send(peer: peer, paired: false, urls: urls)
+        let transfer = transfers.send(peer: peer, paired: false, urls: urls)
+        trackCopies(urls, of: transfer)
+        return transfer
     }
 
     func requestSASPairing(with peer: Peer) {
@@ -552,7 +562,7 @@ final class AppModel {
             lastSendError = L.t("error_files_unreadable")
             return nil
         }
-        return await send(to: peer, urls: staged)
+        return await sendStaged(to: peer, urls: staged)
     }
 
     #if os(iOS)
@@ -564,30 +574,62 @@ final class AppModel {
             lastSendError = L.t("error_files_unprepared")
             return nil
         }
-        return await send(to: peer, urls: staged)
+        return await sendStaged(to: peer, urls: staged)
     }
     #endif
 
     func sendPendingBatch(to peer: Peer) async -> Transfer? {
         guard let batch = pendingShareBatch else { return nil }
-        pendingShareBatch = nil
-        return await send(to: peer, urls: batch.urls)
+        // Kept until it is really sent, so another device can be tried.
+        guard let transfer = await send(to: peer, urls: batch.urls) else { return nil }
+        if pendingShareBatch == batch { pendingShareBatch = nil }
+        return transfer
+    }
+
+    private func sendStaged(to peer: Peer, urls: [URL]) async -> Transfer? {
+        let transfer = await send(to: peer, urls: urls)
+        if transfer == nil { deleteFolder(of: urls) }
+        return transfer
     }
 
     private func send(to peer: Peer, urls: [URL]) async -> Transfer? {
         do {
             let peerID = try await ensureConnection(to: peer)
+            guard !Task.isCancelled else { return nil }
             lastSendError = nil
-            return transfers.send(
+            let transfer = transfers.send(
                 peer: peerRef(for: peer, peerID: peerID),
                 paired: isPaired(peer),
                 urls: urls
             )
+            trackCopies(urls, of: transfer)
+            return transfer
         } catch {
             lastSendError = coreErrorMessage(error)
             logger.error("send to \(peer.displayName) failed: \(self.lastSendError ?? "")")
             return nil
         }
+    }
+
+    private func trackCopies(_ urls: [URL], of transfer: Transfer?) {
+        guard let transfer, let folder = urls.first?.deletingLastPathComponent() else { return }
+        sentCopies[transfer.id] = folder
+    }
+
+    private func deleteFolder(of urls: [URL]) {
+        guard let folder = urls.first?.deletingLastPathComponent() else { return }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private func deleteCopies(of transferID: TransferID) {
+        guard let folder = sentCopies.removeValue(forKey: transferID) else { return }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    /// Copies whose transfer never ended because Send quit first.
+    private func deleteLeftoverCopies() {
+        try? FileManager.default.removeItem(at: Self.outgoingDirectory)
+        AppGroup.removeBatches(olderThan: .now.addingTimeInterval(-3600), except: pendingShareBatch?.id)
     }
 
     /// One directory per batch applies the receiver's " (2)" policy at the source.
