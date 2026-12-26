@@ -3,7 +3,6 @@ package com.tsubuzaki.WoooshGo.core
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
-import android.provider.OpenableColumns
 import android.util.Log
 import com.tsubuzaki.WoooshGo.R
 import com.tsubuzaki.WoooshGo.identity.IdentityManager
@@ -352,7 +351,7 @@ class RealCore(
                 "file", null -> uri.path?.takeIf { File(it).isFile }
                 else -> runCatching {
                     if (!outbox.isDirectory) outbox.mkdirs()
-                    val target = uniqueIn(outbox, displayNameOf(uri))
+                    val target = uniqueIn(outbox, appContext.contentResolver.displayNameOf(uri))
                     appContext.contentResolver.openInputStream(uri)?.use { input ->
                         target.outputStream().use { input.copyTo(it) }
                     } ?: return@runCatching null
@@ -363,31 +362,6 @@ class RealCore(
                 }
             }
         }
-    }
-
-    private fun displayNameOf(uri: Uri): String {
-        runCatching {
-            appContext.contentResolver
-                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst() && !cursor.isNull(0)) return cursor.getString(0)
-                }
-        }
-        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-            ?: "shared-file"
-    }
-
-    private fun uniqueIn(dir: File, name: String): File {
-        var candidate = File(dir, name)
-        var counter = 2
-        while (candidate.exists()) {
-            val dot = name.lastIndexOf('.')
-            val base = if (dot > 0) name.substring(0, dot) else name
-            val ext = if (dot > 0) name.substring(dot) else ""
-            candidate = File(dir, "$base ($counter)$ext")
-            counter++
-        }
-        return candidate
     }
 
     private fun adapt(event: FfiEvent): CoreEvent? = when (event) {

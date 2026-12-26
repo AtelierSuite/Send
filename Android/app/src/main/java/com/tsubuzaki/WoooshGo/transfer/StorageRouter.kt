@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.tsubuzaki.WoooshGo.core.safeFileName
 import java.io.File
 import java.io.IOException
 import kotlin.coroutines.resume
@@ -33,7 +34,7 @@ class StorageRouter(context: Context) {
         subfolder: String?,
     ): RoutedFile {
         if (!staged.isFile) throw IOException("Staged file missing: ${staged.path}")
-        val name = sanitize(preferredName)
+        val name = safeFileName(preferredName, "received-file")
         return if (Build.VERSION.SDK_INT >= 29) {
             routeViaMediaStore(staged, name, mime, subfolder)
         } else {
@@ -128,16 +129,6 @@ class StorageRouter(context: Context) {
             if (!isTaken(candidate)) return candidate
             counter++
         }
-    }
-
-    /** Receiver-side name sanitization (PROTOCOL.md §5). */
-    private fun sanitize(name: String): String {
-        val cleaned = name
-            .replace('/', '_')
-            .replace('\\', '_')
-            .filter { it.code >= 0x20 }
-            .trim()
-        return cleaned.ifBlank { "received-file" }
     }
 
     private companion object {
