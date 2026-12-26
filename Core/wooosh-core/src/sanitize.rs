@@ -67,7 +67,15 @@ fn sanitize_name_for(name: &str, windows: bool) -> Result<String, SanitizeError>
     if stripped.chars().all(|c| c == '.') {
         return Err(SanitizeError::DotDot);
     }
-    Ok(if windows { windows_safe(&stripped) } else { stripped })
+    if windows {
+        let safe = windows_safe(&stripped);
+        if safe.is_empty() {
+            return Err(SanitizeError::Empty);
+        }
+        Ok(safe)
+    } else {
+        Ok(stripped)
+    }
 }
 
 /// Paths are forward-slash separated on the wire; the result never escapes.
@@ -181,6 +189,9 @@ mod tests {
         assert_eq!(name("Foo | Bar.png"), "Foo _ Bar.png");
         assert_eq!(name("C:notes.txt"), "C_notes.txt");
         assert_eq!(name("report. . "), "report");
+        assert_eq!(sanitize_name_for(". .", true), Err(SanitizeError::Empty));
+        assert_eq!(sanitize_name_for(".. .", true), Err(SanitizeError::Empty));
+        assert_eq!(sanitize_name_for(". .", false).unwrap(), ". .");
         assert_eq!(sanitize_name_for("a:b?.txt", false).unwrap(), "a:b?.txt");
 
         let rel = |r| sanitize_rel_path_for(r, true);
