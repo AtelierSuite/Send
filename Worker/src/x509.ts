@@ -74,7 +74,6 @@ function parseTime(d: Der): number {
 }
 
 export interface Certificate {
-  der: Uint8Array;
   tbs: Uint8Array;
   sigAlg: string;
   signature: Uint8Array;
@@ -118,7 +117,6 @@ export function parseCertificate(der: Uint8Array): Certificate {
     }
   }
   return {
-    der,
     tbs: tbsD.bytes,
     sigAlg: oidString(derChildren(algD)[0]),
     signature: sigD.value.subarray(1),

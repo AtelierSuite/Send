@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { b64urlEncode } from "../src/bytes";
 import type { Env } from "../src/env";
 import { networkKey } from "../src/room";
-import { sealAdmission, utcDay } from "../src/token";
+import { sealAdmission } from "../src/token";
 
 const testEnv = env as unknown as Env;
 const worker = (workerExports as unknown as { default: Fetcher }).default;
@@ -83,7 +83,7 @@ async function join(room: string, role: string, admit: object, ip?: string): Pro
 }
 
 const appToken = () =>
-  sealAdmission(testEnv, { tier: "app", qk: b64urlEncode(crypto.getRandomValues(new Uint8Array(16))), day: utcDay(), exp: Date.now() + 60_000 });
+  sealAdmission(testEnv, { tier: "app", qk: b64urlEncode(crypto.getRandomValues(new Uint8Array(16))), exp: Date.now() + 60_000 });
 
 describe("rendezvous room", () => {
   it("rejects malformed paths and non-WebSocket requests", async () => {

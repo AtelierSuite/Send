@@ -239,7 +239,7 @@ Admission runs **on the room's own WebSocket** (§9.4), before the client may do
 
 1. On connect the room sends `{ t: "challenge", nonce }`: 32 random bytes, held in the socket's attachment for this connection only.
 2. The client answers `{ t: "admit", … }` with exactly one of: a cached `token`; `apple` evidence; `android` evidence; `tpm` evidence (which adds a second round, below); or `anon: true`. Evidence is bound to `nonce` per platform (table below).
-3. On success → `{ t: "admitted", tier, token?, key_credential? }`. `token` is an HMAC-SHA256-sealed JSON blob `{ tier, qk, day, exp }`, valid **24 h**, that the client caches and presents instead of evidence on later joins. Only this Worker ever verifies it, so a MAC suffices. Unverified admissions receive no token.
+3. On success → `{ t: "admitted", tier, token?, key_credential? }`. `token` is an HMAC-SHA256-sealed JSON blob `{ tier, qk, exp }`, valid **24 h**, that the client caches and presents instead of evidence on later joins. Only this Worker ever verifies it, so a MAC suffices. Unverified admissions receive no token.
 
 A refused admission answers `{ t: "error", code }` and closes. `bad_token` and `attestation_failed` make the client clear its cached token and key credential and retry once; if a fresh proof was refused, the retry is anonymous rather than a repeat of the same proof.
 
