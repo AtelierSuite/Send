@@ -2129,6 +2129,7 @@ dependencies = [
  "anyhow",
  "clap",
  "env_logger",
+ "hex",
  "wooosh-core",
 ]
 
