@@ -1,25 +1,18 @@
 import Foundation
 #if os(iOS)
+import os
 import Photos
 #endif
 
 /// Destinations for a verified staged file (DESIGN.md §6): iOS sends media to
-/// Photos (add-only) and documents to Documents/ (Files via UIFileSharingEnabled),
+/// Photos (add-only) and documents, plus media Photos will not take, to Documents/
+/// (Files via UIFileSharingEnabled),
 /// macOS everything to ~/Downloads. Collisions append " (2)", never overwrite,
 /// and staging is only cleared once the file has really landed.
 enum StorageRouter {
-    enum RoutingError: LocalizedError {
+    enum RoutingError: Error {
         case photosPermissionDenied
         case destinationUnavailable
-
-        var errorDescription: String? {
-            switch self {
-            case .photosPermissionDenied:
-                "Send isn't allowed to add to your Photos library."
-            case .destinationUnavailable:
-                L.t("error_storage_unavailable")
-            }
-        }
     }
 
     /// `url` is nil for Photos insertions: the app may keep no path for those.
@@ -30,19 +23,22 @@ enum StorageRouter {
 
     static func route(stagedURL: URL, kind: FileKind) async throws -> Placement {
         #if os(iOS)
-        switch kind {
-        case .photo, .video:
-            try await saveToPhotoLibrary(stagedURL: stagedURL, kind: kind)
-            try? FileManager.default.removeItem(at: stagedURL)
-            return Placement(label: L.t("storage_location_photos"), url: nil)
-        case .document:
-            guard let documents = FileManager.default.urls(
-                for: .documentDirectory, in: .userDomainMask).first else {
-                throw RoutingError.destinationUnavailable
+        if kind != .document {
+            do {
+                try await saveToPhotoLibrary(stagedURL: stagedURL, kind: kind)
+                try? FileManager.default.removeItem(at: stagedURL)
+                return Placement(label: L.t("storage_location_photos"), url: nil)
+            } catch {
+                // Photos denied or refused it; staging is out of the user's reach, Files is not.
+                logger.error("Photos refused a received file, saving to Files: \(error)")
             }
-            let url = try moveAvoidingCollision(from: stagedURL, intoDirectory: documents)
-            return Placement(label: L.t("storage_location_files"), url: url)
         }
+        guard let documents = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first else {
+            throw RoutingError.destinationUnavailable
+        }
+        let url = try moveAvoidingCollision(from: stagedURL, intoDirectory: documents)
+        return Placement(label: L.t("storage_location_files"), url: url)
         #else
         guard let downloads = FileManager.default.urls(
             for: .downloadsDirectory, in: .userDomainMask).first else {
@@ -54,6 +50,8 @@ enum StorageRouter {
     }
 
     #if os(iOS)
+    private static let logger = Logger(subsystem: "com.tsubuzaki.Wooosh", category: "storage")
+
     private static func saveToPhotoLibrary(stagedURL: URL, kind: FileKind) async throws {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
