@@ -380,6 +380,7 @@ class TransferManager(
             is CoreEvent.TransferError -> {
                 endPending(event.transferId)
                 clearOutgoingOffer(event.transferId)
+                _pendingOffer.update { offer -> offer?.takeIf { it.transferId != event.transferId } }
                 var known = false
                 updateTransfer(event.transferId) { transfer ->
                     known = true

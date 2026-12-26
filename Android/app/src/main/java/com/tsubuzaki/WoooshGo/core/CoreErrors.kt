@@ -29,6 +29,8 @@ fun transferErrorMessage(context: Context, raw: String?): String {
             text.contains("pairing_required") -> R.string.error_pairing_required
             text.contains("version") -> R.string.error_version_mismatch
             text.contains("key_changed") -> R.string.error_key_changed
+            text.startsWith("i/o error") -> R.string.error_io
+            text.startsWith("unknown transfer") -> R.string.error_unknown_transfer
             else -> R.string.error_transfer_failed
         }
     )

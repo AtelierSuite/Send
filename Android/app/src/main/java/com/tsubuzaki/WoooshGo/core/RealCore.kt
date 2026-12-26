@@ -330,7 +330,10 @@ class RealCore(
             runCatching { ffi.respondToOffer(transferId, acceptedFileIds) }
                 .onFailure { error ->
                     Log.w(TAG, "respondToOffer failed", error)
-                    _events.emit(CoreEvent.TransferError(transferId, userMessage(error), false))
+                    // The core reports every other failure itself, as a TransferError.
+                    if (error is WoooshException.UnknownTransfer) {
+                        _events.emit(CoreEvent.TransferError(transferId, error.message.orEmpty(), false))
+                    }
                 }
         }
     }
