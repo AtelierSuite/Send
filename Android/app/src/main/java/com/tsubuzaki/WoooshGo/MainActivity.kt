@@ -202,6 +202,7 @@ private fun AppRoot(viewModel: MainViewModel) {
                         viewModel.sendToPeer(peer, uris)
                     }
                 },
+                onHoldFiles = viewModel::holdFiles,
                 internetEnabled = settings?.internetEnabled != false,
                 onOtherDevice = { screen = Screen.OTHER_DEVICE },
                 onSendStaged = { peer ->

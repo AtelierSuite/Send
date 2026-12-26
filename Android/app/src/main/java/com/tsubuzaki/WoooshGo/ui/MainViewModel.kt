@@ -133,6 +133,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.transferManager.sendToPeer(peer, staged.uris, onlyTo = deviceId)
     }
 
+    fun holdFiles(uris: List<Uri>) = app.outbox.arm(OutboxRepository.StagedShare(uris))
+
     fun dismissStaged() = app.outbox.clear()
 
     fun acceptOffer() {
