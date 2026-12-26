@@ -89,7 +89,7 @@ public sealed class NativeWoooshCore : IWoooshCore
             }
 
             UniffiCall.Rust((ref RustCallStatus status) =>
-                NativeMethods.uniffi_wooosh_core_fn_method_woooshcore_stop(_handle, ref status));
+                NativeMethods.uniffi_wooosh_core_fn_method_woooshcore_stop(CloneHandle(), ref status));
         }
     });
 
@@ -116,19 +116,17 @@ public sealed class NativeWoooshCore : IWoooshCore
 
     public Task<bool> RevokePeerAsync(byte[] publicKey) => Task.Run(() =>
     {
-        RequireHandle();
         var result = UniffiCall.Rust((ref RustCallStatus status) =>
             NativeMethods.uniffi_wooosh_core_fn_method_woooshcore_revoke_peer(
-                _handle, UniffiSerialization.LowerBytes(publicKey), ref status));
+                CloneHandle(), UniffiSerialization.LowerBytes(publicKey), ref status));
         return result != 0;
     });
 
     public string BeginPairingQr()
     {
-        RequireHandle();
         return UniffiSerialization.LiftString(
             UniffiCall.Rust((ref RustCallStatus status) =>
-                NativeMethods.uniffi_wooosh_core_fn_method_woooshcore_begin_pairing_qr(_handle, ref status)));
+                NativeMethods.uniffi_wooosh_core_fn_method_woooshcore_begin_pairing_qr(CloneHandle(), ref status)));
     }
 
     public PairingCodeInfo? ParsePairingCode(string payload) =>
@@ -137,37 +135,33 @@ public sealed class NativeWoooshCore : IWoooshCore
 
     public Task PairWithQrAsync(string payload) => Task.Run(() =>
     {
-        RequireHandle();
         // Blocking by design: hints are raced but the reply timeout is 20 s.
         UniffiSerialization.LiftString(
             UniffiCall.Rust((ref RustCallStatus status) =>
                 NativeMethods.uniffi_wooosh_core_fn_method_woooshcore_pair_with_qr(
-                    _handle, UniffiSerialization.LowerString(payload), ref status)));
+                    CloneHandle(), UniffiSerialization.LowerString(payload), ref status)));
     });
 
     public void RequestSasPairing(string peerId)
     {
-        RequireHandle();
         UniffiCall.Rust((ref RustCallStatus status) =>
             NativeMethods.uniffi_wooosh_core_fn_method_woooshcore_request_sas_pairing(
-                _handle, UniffiSerialization.LowerString(peerId), ref status));
+                CloneHandle(), UniffiSerialization.LowerString(peerId), ref status));
     }
 
     public void ConfirmSas(string peerId, bool accepted)
     {
-        RequireHandle();
         UniffiCall.Rust((ref RustCallStatus status) =>
             NativeMethods.uniffi_wooosh_core_fn_method_woooshcore_confirm_sas(
-                _handle, UniffiSerialization.LowerString(peerId), accepted ? (sbyte)1 : (sbyte)0, ref status));
+                CloneHandle(), UniffiSerialization.LowerString(peerId), accepted ? (sbyte)1 : (sbyte)0, ref status));
     }
 
     public Task<string> ConnectPeerAsync(string addr, byte[]? expectedPublicKey = null) => Task.Run(() =>
     {
-        RequireHandle();
         return UniffiSerialization.LiftString(
             UniffiCall.Rust((ref RustCallStatus status) =>
                 NativeMethods.uniffi_wooosh_core_fn_method_woooshcore_connect_peer(
-                    _handle,
+                    CloneHandle(),
                     UniffiSerialization.LowerString(addr),
                     UniffiSerialization.LowerOptionalBytes(expectedPublicKey),
                     ref status)));
@@ -179,11 +173,10 @@ public sealed class NativeWoooshCore : IWoooshCore
 
     public void RespondToOffer(TransferId transferId, IReadOnlyList<FileId> acceptedFileIds)
     {
-        RequireHandle();
         var ids = acceptedFileIds.Select(id => id.Value).ToList();
         UniffiCall.Rust((ref RustCallStatus status) =>
             NativeMethods.uniffi_wooosh_core_fn_method_woooshcore_respond_to_offer(
-                _handle,
+                CloneHandle(),
                 UniffiSerialization.LowerString(transferId.Value),
                 UniffiSerialization.LowerUInt32Sequence(ids),
                 ref status));
@@ -191,7 +184,6 @@ public sealed class NativeWoooshCore : IWoooshCore
 
     public void Cancel(TransferId transferId, FileId? fileId = null)
     {
-        RequireHandle();
         var lowered = new UniffiSerialization.BufferWriter();
         if (fileId is null)
         {
@@ -205,7 +197,7 @@ public sealed class NativeWoooshCore : IWoooshCore
 
         UniffiCall.Rust((ref RustCallStatus status) =>
             NativeMethods.uniffi_wooosh_core_fn_method_woooshcore_cancel(
-                _handle,
+                CloneHandle(),
                 UniffiSerialization.LowerString(transferId.Value),
                 RustBuffer.FromBytes(lowered.ToArray()),
                 ref status));
@@ -225,11 +217,18 @@ public sealed class NativeWoooshCore : IWoooshCore
     /// <summary>Called from the core's event thread.</summary>
     internal void Publish(CoreEvent coreEvent) => EventReceived?.Invoke(coreEvent);
 
-    private void RequireHandle()
+    /// <summary>Every method call consumes the handle it is given, so each gets its own.</summary>
+    private IntPtr CloneHandle()
     {
-        if (_handle == IntPtr.Zero)
+        lock (_gate)
         {
-            throw new CoreException(Strings.Get("ErrorNotStarted"));
+            if (_handle == IntPtr.Zero)
+            {
+                throw new CoreException(Strings.Get("ErrorNotStarted"));
+            }
+
+            return UniffiCall.Rust((ref RustCallStatus status) =>
+                NativeMethods.uniffi_wooosh_core_fn_clone_woooshcore(_handle, ref status));
         }
     }
 
