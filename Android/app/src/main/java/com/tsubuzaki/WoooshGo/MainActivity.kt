@@ -209,6 +209,11 @@ private fun AppRoot(viewModel: MainViewModel) {
                         viewModel.sendStaged(peer)
                     }
                 },
+                onSendDirectShare = { peer, deviceId ->
+                    withTransferPermissions(includeStorage = false) {
+                        viewModel.sendDirectShare(peer, deviceId)
+                    }
+                },
                 onDismissStaged = viewModel::dismissStaged,
                 onCancelTransfer = viewModel::cancelTransfer,
                 onDismissTransfer = viewModel::dismissTransfer,

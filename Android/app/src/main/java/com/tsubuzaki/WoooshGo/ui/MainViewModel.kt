@@ -127,6 +127,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.transferManager.sendToPeer(peer, staged.uris)
     }
 
+    fun sendDirectShare(peer: Peer, deviceId: String) {
+        val staged = app.outbox.staged.value ?: return
+        app.outbox.clear()
+        app.transferManager.sendToPeer(peer, staged.uris, onlyTo = deviceId)
+    }
+
     fun dismissStaged() = app.outbox.clear()
 
     fun acceptOffer() {

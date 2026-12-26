@@ -147,13 +147,19 @@ class TransferManager(
         }
     }
 
-    /** Dials a discovered row and attaches the DeviceID it proves to that row. */
-    suspend fun connect(peer: Peer): String = withContext(Dispatchers.IO) {
+    /**
+     * Dials a discovered row and attaches the DeviceID it proves to that row. With [onlyTo],
+     * any device other than that paired one is refused.
+     */
+    suspend fun connect(peer: Peer, onlyTo: String? = null): String = withContext(Dispatchers.IO) {
         val addr = peer.address
         // An internet row (PROTOCOL.md §9) never has an mDNS address, only a DeviceID.
         peer.peerId?.takeIf { addr == null }?.let { return@withContext it }
         // Always pin: the core's address fallback misses a peer that moved.
-        val pinnedKey = trustStore.pinnedKeyFor(peer.peerId)
+        val pinnedKey = trustStore.pinnedKeyFor(onlyTo ?: peer.peerId)
+        if (onlyTo != null && pinnedKey == null) {
+            throw CoreException(context.getString(R.string.error_connect))
+        }
         Log.i(
             TAG,
             "connect ${peer.displayName} at $addr " +
@@ -164,7 +170,7 @@ class TransferManager(
         peerId
     }
 
-    fun sendToPeer(peer: Peer, uris: List<Uri>) {
+    fun sendToPeer(peer: Peer, uris: List<Uri>, onlyTo: String? = null) {
         if (peer.address == null && peer.peerId == null) {
             scope.launch {
                 _errors.emit(context.getString(R.string.error_still_resolving, peer.displayName))
@@ -175,7 +181,7 @@ class TransferManager(
         beginPending(pendingKey)
         scope.launch(Dispatchers.IO) {
             try {
-                val peerId = connect(peer)
+                val peerId = connect(peer, onlyTo)
                 persistReadGrants(uris)
                 val transferId = core.send(peerId, uris)
                 requestedPeerNames[transferId] = peer.displayName

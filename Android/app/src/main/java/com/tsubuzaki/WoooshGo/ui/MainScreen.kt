@@ -92,6 +92,7 @@ fun MainScreen(
     internetEnabled: Boolean,
     onOtherDevice: () -> Unit,
     onSendStaged: (Peer) -> Unit,
+    onSendDirectShare: (Peer, String) -> Unit,
     onDismissStaged: () -> Unit,
     onCancelTransfer: (TransferId) -> Unit,
     onDismissTransfer: (TransferId) -> Unit,
@@ -122,14 +123,17 @@ fun MainScreen(
         launchTarget = null
     }
 
-    // The display-name fallback exists because a fresh row has no DeviceID until it connects.
+    // A fresh row has no DeviceID, and its name proves nothing: it only picks which row to
+    // dial, and the dial is pinned to the chosen device's key. Two matches wait for a tap.
     LaunchedEffect(stagedShare, peers) {
         val share = stagedShare ?: return@LaunchedEffect
         val alive = peers.filterNot { it.isStale }
-        val target = share.targetDeviceId
-            ?.let { id -> alive.firstOrNull { it.peerId == id } }
-            ?: share.targetDisplayName?.let { name -> alive.firstOrNull { it.displayName == name } }
-        target?.let(onSendStaged)
+        val deviceId = share.targetDeviceId ?: return@LaunchedEffect
+        val target = alive.firstOrNull { it.peerId == deviceId }
+            ?: alive.singleOrNull {
+                it.peerId == null && it.address != null && it.displayName == share.targetDisplayName
+            }
+        target?.let { onSendDirectShare(it, deviceId) }
     }
 
     Scaffold(
