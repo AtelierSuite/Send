@@ -96,8 +96,6 @@ let iPhoneScreenshots = [
     Screenshot(name: "06-settings", copy: settingsCopy),
 ]
 
-let iPadScreenshots = iPhoneScreenshots
-
 /// Settings on the Mac is its own window behind ⌘, so it is left out.
 let macScreenshots = [
     Screenshot(name: "01-devices", copy: devicesCopy),
@@ -321,12 +319,8 @@ func drawMac(copy: Copy, raw: NSImage, sheet: Sheet?, canvasSize: NSSize) {
     let inkHeight = header.size.height + captionGap + caption.inkBottom - header.inkTop
     let headerTop = ((canvasSize.height + inkHeight) / 2 + header.inkTop).rounded()
     let textCenter = margin * 1.6 + textWidth / 2
-    // `Line` centres across a width, so it is drawn into a band around the text column.
     for (line, top) in [(header, headerTop), (caption, headerTop - header.size.height - captionGap)] {
-        (line.text as NSString).draw(
-            at: NSPoint(x: textCenter - line.size.width / 2, y: top - line.size.height),
-            withAttributes: line.attributes
-        )
+        line.draw(top: top, canvasWidth: 2 * textCenter)
     }
 
     drawWindow(raw, in: windowRect)
@@ -473,7 +467,7 @@ func write(_ image: NSImage, canvasSize: NSSize, shot: Screenshot, language: Str
 }
 
 var allOK = true
-let sets: [(Device, [Screenshot])] = [(.iPhone, iPhoneScreenshots), (.iPad, iPadScreenshots), (.mac, macScreenshots)]
+let sets: [(Device, [Screenshot])] = [(.iPhone, iPhoneScreenshots), (.iPad, iPhoneScreenshots), (.mac, macScreenshots)]
 for language in languages {
     for (device, shots) in sets where device.isRequested {
         for shot in shots {

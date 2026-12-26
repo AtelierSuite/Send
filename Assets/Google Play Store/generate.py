@@ -122,8 +122,7 @@ def phone_shot(raw, caption, sub, out, dark=False):
     for line in lines:
         text_center(d, W / 2, y, line, font(104, 750))
         y += 124
-    if sub:
-        text_center(d, W / 2, y + 26, sub, font(50, 450), (255, 255, 255))
+    text_center(d, W / 2, y + 26, sub, font(50, 450))
     top = 600
 
     # The whole screen stays visible: the offer sheet's buttons sit at the very bottom.
