@@ -65,6 +65,7 @@ import com.tsubuzaki.WoooshGo.R
 import com.tsubuzaki.WoooshGo.pairing.QrCodes
 import com.tsubuzaki.WoooshGo.pairing.QrScanner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -132,14 +133,20 @@ fun PairingScreen(
 private fun ShowCodeTab(beginPairingQr: () -> String) {
     var payload by remember { mutableStateOf<String?>(null) }
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var notReady by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.Default) {
-            val newPayload = beginPairingQr()
-            val bitmap = QrCodes.encode(newPayload, 720)
-            withContext(Dispatchers.Main) {
+        // Throws until the core has started, which happens in the background at launch.
+        while (payload == null) {
+            runCatching {
+                withContext(Dispatchers.Default) { beginPairingQr().let { it to QrCodes.encode(it, 720) } }
+            }.onSuccess { (newPayload, bitmap) ->
                 payload = newPayload
                 qrBitmap = bitmap
+                notReady = false
+            }.onFailure {
+                notReady = true
+                delay(500)
             }
         }
     }
@@ -168,6 +175,14 @@ private fun ShowCodeTab(beginPairingQr: () -> String) {
                 contentAlignment = Alignment.Center,
             ) {
                 CircularProgressIndicator()
+            }
+            if (notReady) {
+                Text(
+                    text = stringResource(R.string.error_not_started),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
             }
         } else {
             // Always black-on-white so any scanner can read it, whatever the theme.
