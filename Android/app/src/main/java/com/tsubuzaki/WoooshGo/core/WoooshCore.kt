@@ -22,8 +22,6 @@ data class CoreConfig(
     val stagingDir: String,
     /** App-private; the core's pinned peer keys (PROTOCOL.md §4.5). */
     val trustStorePath: String,
-    /** Bind address; null = 0.0.0.0 on an ephemeral UDP port. */
-    val listenAddr: String? = null,
 )
 
 /** Keyed by DeviceID; [publicKey] is the key proven in the TLS handshake, or null. */
@@ -97,6 +95,9 @@ data class TrustedPeerInfo(
     }
 }
 
+/** [fileCount] is lower than the number picked when some could not be read. */
+data class SentFiles(val transferId: TransferId, val fileCount: Int)
+
 data class FileMeta(
     val id: FileId,
     val name: String,
@@ -118,6 +119,7 @@ data class TicketInfo(
     val publicKey: ByteArray,
     val deviceName: String?,
     val expired: Boolean,
+    val ticketId: String,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -125,6 +127,7 @@ data class TicketInfo(
         return deviceId == other.deviceId &&
             deviceName == other.deviceName &&
             expired == other.expired &&
+            ticketId == other.ticketId &&
             publicKey.contentEquals(other.publicKey)
     }
 
@@ -132,6 +135,7 @@ data class TicketInfo(
         var result = deviceId.hashCode()
         result = 31 * result + (deviceName?.hashCode() ?: 0)
         result = 31 * result + expired.hashCode()
+        result = 31 * result + ticketId.hashCode()
         result = 31 * result + publicKey.contentHashCode()
         return result
     }
@@ -156,7 +160,11 @@ sealed interface CoreEvent {
     ) : CoreEvent
 
     /** Not a pairing: the authorisation dies with the connection (PROTOCOL.md §9.4). */
-    data class TicketRedeemed(val peer: PeerRef) : CoreEvent
+    data class TicketRedeemed(
+        val peer: PeerRef,
+        val ticketId: String,
+        val published: Boolean,
+    ) : CoreEvent
 
     data class TransferStarted(
         val transferId: TransferId,
@@ -169,6 +177,7 @@ sealed interface CoreEvent {
         val transferId: TransferId,
         val from: PeerRef,
         val manifest: List<FileMeta>,
+        val ticketId: String? = null,
     ) : CoreEvent
 
     data class Progress(
@@ -274,7 +283,7 @@ interface WoooshCore {
     /** Null [expectedPublicKey] leaves the first reconnect to a new address unpinned. */
     suspend fun connectPeer(addr: String, expectedPublicKey: ByteArray? = null): String
 
-    suspend fun send(peerId: String, uris: List<Uri>): TransferId
+    suspend fun send(peerId: String, uris: List<Uri>): SentFiles
 
     /** Empty [acceptedFileIds] declines the whole offer. */
     fun respondToOffer(transferId: TransferId, acceptedFileIds: List<FileId>)

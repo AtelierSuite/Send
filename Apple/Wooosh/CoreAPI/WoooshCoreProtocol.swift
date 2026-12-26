@@ -1,5 +1,4 @@
 import Foundation
-import UniformTypeIdentifiers
 
 // MARK: - Core ↔ shell API contract (DESIGN.md §4)
 // Views and stores talk only to this protocol, never to the generated bindings.
@@ -29,16 +28,6 @@ enum FileKind: String, Sendable {
         else if mime.hasPrefix("video/") { self = .video }
         else { self = .document }
     }
-
-    init(filename: String) {
-        guard let type = UTType(filenameExtension: (filename as NSString).pathExtension) else {
-            self = .document
-            return
-        }
-        if type.conforms(to: .movie) { self = .video }
-        else if type.conforms(to: .image) { self = .photo }
-        else { self = .document }
-    }
 }
 
 /// `id` is the core's DeviceID: BLAKE3(pubkey)[0..16], base32.
@@ -64,15 +53,6 @@ struct PeerRef: Hashable, Identifiable, Sendable {
     var symbolName: String { DeviceIcon.symbol(forCoreType: deviceType) }
 }
 
-/// Parsed without dialling (PROTOCOL.md §9.3). `publicKey` pins the handshake:
-/// arriving out of band is what makes the internet path MITM-proof.
-struct TicketInfo: Sendable {
-    let publicKey: Data
-    let deviceID: String
-    let deviceName: String?
-    let expired: Bool
-}
-
 /// Straight from the core's trust store; the shell keeps none (PROTOCOL.md §4.5).
 struct TrustedPeerInfo: Hashable, Identifiable, Sendable {
     let publicKey: Data
@@ -81,13 +61,12 @@ struct TrustedPeerInfo: Hashable, Identifiable, Sendable {
     let deviceType: DeviceType?
     let fingerprint: String
     let pairedAt: Date
-    let lastSeen: Date
 
     var id: String { deviceID }
     var symbolName: String { DeviceIcon.symbol(forCoreType: deviceType) }
 }
 
-struct TransferSummary: Sendable {
+struct TransferSummary: Equatable, Sendable {
     let fileCount: Int
     let totalBytes: Int64
     let duration: TimeInterval
@@ -99,8 +78,11 @@ struct CoreConfig: Sendable {
     let visibility: Visibility
     let stagingDirectory: URL
     let trustStoreURL: URL
-    /// nil = ephemeral port on all interfaces.
-    let listenAddress: String?
+}
+
+struct TicketHint: Sendable {
+    let peer: PeerRef
+    let ticketID: String
 }
 
 /// The single source of UI truth for pairing and transfers (DESIGN.md §4).
@@ -113,7 +95,7 @@ enum CoreEvent: Sendable {
     case peerRoute(peerID: String, relayed: Bool)
     case pairingSAS(peer: PeerRef, sixDigits: String)
     /// `trusted` is the core's verdict (pinned key present), not a guess.
-    case incomingOffer(transferID: TransferID, from: PeerRef, trusted: Bool, manifest: [FileMeta])
+    case incomingOffer(transferID: TransferID, from: PeerRef, trusted: Bool, manifest: [FileMeta], ticketID: String? = nil)
     case transferStarted(transferID: TransferID, peerID: String, outgoing: Bool, manifest: [FileMeta])
     case progress(transferID: TransferID, fileID: UInt32, bytes: Int64, totalBytes: Int64, rate: Double, eta: TimeInterval)
     /// Hash-verified in staging; the shell now routes and cleans up (DESIGN.md §6).
@@ -125,7 +107,7 @@ enum CoreEvent: Sendable {
     case keyChanged(peer: PeerRef, expectedPublicKey: Data, presentedPublicKey: Data?)
     case pairingResult(peer: PeerRef, success: Bool, message: String?)
     /// **Not a pairing**: nothing is pinned, and it dies with the connection.
-    case ticketRedeemed(peer: PeerRef)
+    case ticketRedeemed(peer: PeerRef, ticketID: String, published: Bool)
 }
 
 @MainActor
@@ -171,10 +153,7 @@ protocol WoooshCore: AnyObject {
     func redeemTicket(_ ticket: String)
 
     /// Names the device while the dial runs; nil for a non-Wooosh ticket.
-    func peerHint(forTicket ticket: String) -> PeerRef?
-
-    /// nil when the payload is not a ticket.
-    func ticketInfo(for ticket: String) -> TicketInfo?
+    func ticketHint(for ticket: String) -> TicketHint?
 
     /// `nil` is this build's rendezvous service, `""` switches internet
     /// transfers off, and a URL points at a self-deployed Worker. Throws on a
@@ -191,8 +170,6 @@ protocol WoooshCore: AnyObject {
 
     /// Derived by the core; the shell never reimplements it. nil unless 32 bytes.
     func fingerprintPhrase(forPublicKey publicKey: Data) -> String?
-
-    func deviceID(forPublicKey publicKey: Data) -> String?
 
     func send(peerID: String, urls: [URL]) -> TransferID
     func respondToOffer(transferID: TransferID, acceptedFileIDs: [UInt32])

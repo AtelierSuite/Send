@@ -3924,7 +3924,8 @@ data class TicketInfo (
      */
     var `deviceName`: kotlin.String?, 
     var `expiresUnix`: kotlin.ULong, 
-    var `expired`: kotlin.Boolean
+    var `expired`: kotlin.Boolean, 
+    var `ticketId`: kotlin.String
 ) {
     
     companion object
@@ -3941,6 +3942,7 @@ public object FfiConverterTypeTicketInfo: FfiConverterRustBuffer<TicketInfo> {
             FfiConverterOptionalString.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
         )
     }
 
@@ -3949,7 +3951,8 @@ public object FfiConverterTypeTicketInfo: FfiConverterRustBuffer<TicketInfo> {
             FfiConverterString.allocationSize(value.`deviceId`) +
             FfiConverterOptionalString.allocationSize(value.`deviceName`) +
             FfiConverterULong.allocationSize(value.`expiresUnix`) +
-            FfiConverterBoolean.allocationSize(value.`expired`)
+            FfiConverterBoolean.allocationSize(value.`expired`) +
+            FfiConverterString.allocationSize(value.`ticketId`)
     )
 
     override fun write(value: TicketInfo, buf: ByteBuffer) {
@@ -3958,6 +3961,7 @@ public object FfiConverterTypeTicketInfo: FfiConverterRustBuffer<TicketInfo> {
             FfiConverterOptionalString.write(value.`deviceName`, buf)
             FfiConverterULong.write(value.`expiresUnix`, buf)
             FfiConverterBoolean.write(value.`expired`, buf)
+            FfiConverterString.write(value.`ticketId`, buf)
     }
 }
 
@@ -4173,7 +4177,9 @@ sealed class CoreEvent {
     data class TicketRedeemed(
         val `peerId`: kotlin.String, 
         val `peerPubkey`: kotlin.ByteArray, 
-        val `deviceName`: kotlin.String) : CoreEvent() {
+        val `deviceName`: kotlin.String, 
+        val `ticketId`: kotlin.String, 
+        val `published`: kotlin.Boolean) : CoreEvent() {
         companion object
     }
     
@@ -4199,7 +4205,8 @@ sealed class CoreEvent {
         val `trusted`: kotlin.Boolean, 
         val `fingerprint`: kotlin.String, 
         val `files`: List<OfferedFile>, 
-        val `totalBytes`: kotlin.ULong) : CoreEvent() {
+        val `totalBytes`: kotlin.ULong, 
+        val `ticketId`: kotlin.String?) : CoreEvent() {
         companion object
     }
     
@@ -4299,6 +4306,8 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 FfiConverterString.read(buf),
                 FfiConverterByteArray.read(buf),
                 FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterBoolean.read(buf),
                 )
             6 -> CoreEvent.PairingResult(
                 FfiConverterString.read(buf),
@@ -4317,6 +4326,7 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 FfiConverterString.read(buf),
                 FfiConverterSequenceTypeOfferedFile.read(buf),
                 FfiConverterULong.read(buf),
+                FfiConverterOptionalString.read(buf),
                 )
             8 -> CoreEvent.TransferStarted(
                 FfiConverterString.read(buf),
@@ -4403,6 +4413,8 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 + FfiConverterString.allocationSize(value.`peerId`)
                 + FfiConverterByteArray.allocationSize(value.`peerPubkey`)
                 + FfiConverterString.allocationSize(value.`deviceName`)
+                + FfiConverterString.allocationSize(value.`ticketId`)
+                + FfiConverterBoolean.allocationSize(value.`published`)
             )
         }
         is CoreEvent.PairingResult -> {
@@ -4429,6 +4441,7 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 + FfiConverterString.allocationSize(value.`fingerprint`)
                 + FfiConverterSequenceTypeOfferedFile.allocationSize(value.`files`)
                 + FfiConverterULong.allocationSize(value.`totalBytes`)
+                + FfiConverterOptionalString.allocationSize(value.`ticketId`)
             )
         }
         is CoreEvent.TransferStarted -> {
@@ -4529,6 +4542,8 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 FfiConverterString.write(value.`peerId`, buf)
                 FfiConverterByteArray.write(value.`peerPubkey`, buf)
                 FfiConverterString.write(value.`deviceName`, buf)
+                FfiConverterString.write(value.`ticketId`, buf)
+                FfiConverterBoolean.write(value.`published`, buf)
                 Unit
             }
             is CoreEvent.PairingResult -> {
@@ -4551,6 +4566,7 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 FfiConverterString.write(value.`fingerprint`, buf)
                 FfiConverterSequenceTypeOfferedFile.write(value.`files`, buf)
                 FfiConverterULong.write(value.`totalBytes`, buf)
+                FfiConverterOptionalString.write(value.`ticketId`, buf)
                 Unit
             }
             is CoreEvent.TransferStarted -> {

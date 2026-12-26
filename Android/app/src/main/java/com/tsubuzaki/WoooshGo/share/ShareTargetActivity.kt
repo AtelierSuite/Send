@@ -3,7 +3,7 @@ package com.tsubuzaki.WoooshGo.share
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.provider.OpenableColumns
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -25,6 +25,9 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
 import com.tsubuzaki.WoooshGo.MainActivity
 import com.tsubuzaki.WoooshGo.R
+import com.tsubuzaki.WoooshGo.core.displayNameOf
+import com.tsubuzaki.WoooshGo.core.shareStagingRoot
+import com.tsubuzaki.WoooshGo.core.uniqueIn
 import com.tsubuzaki.WoooshGo.WoooshApplication
 import com.tsubuzaki.WoooshGo.ui.theme.WoooshTheme
 import java.io.File
@@ -65,7 +68,8 @@ class ShareTargetActivity : ComponentActivity() {
 
         val app = application as WoooshApplication
         lifecycleScope.launch {
-            val staged = withContext(Dispatchers.IO) { stageAll(extractUris(intent)) }
+            val shared = extractUris(intent)
+            val staged = withContext(Dispatchers.IO) { stageAll(shared) }
             if (staged.isEmpty()) {
                 Toast.makeText(
                     this@ShareTargetActivity,
@@ -74,6 +78,14 @@ class ShareTargetActivity : ComponentActivity() {
                 ).show()
                 finish()
                 return@launch
+            }
+
+            if (staged.size < shared.size) {
+                Toast.makeText(
+                    this@ShareTargetActivity,
+                    getString(R.string.error_files_skipped),
+                    Toast.LENGTH_LONG,
+                ).show()
             }
 
             val shortcutId = intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)
@@ -117,16 +129,18 @@ class ShareTargetActivity : ComponentActivity() {
     }
 
     private fun stageAll(uris: List<Uri>): List<Uri> {
-        val stagingRoot = File(cacheDir, "share_staging/${UUID.randomUUID()}").apply { mkdirs() }
+        val stagingRoot = File(shareStagingRoot(this), UUID.randomUUID().toString()).apply { mkdirs() }
         val staged = uris.mapNotNull { uri ->
             runCatching {
-                val name = displayNameOf(uri)
-                val target = uniqueIn(stagingRoot, name)
+                val target = uniqueIn(stagingRoot, contentResolver.displayNameOf(uri))
                 contentResolver.openInputStream(uri)?.use { input ->
                     target.outputStream().use { input.copyTo(it) }
                 } ?: return@runCatching null
                 Uri.fromFile(target)
-            }.getOrNull()
+            }.getOrElse {
+                Log.w("WoooshShare", "could not stage $uri", it)
+                null
+            }
         }
         if (staged.isNotEmpty()) return staged
 
@@ -135,30 +149,5 @@ class ShareTargetActivity : ComponentActivity() {
         val target = uniqueIn(stagingRoot, "Shared text.txt")
         target.writeText(text)
         return listOf(Uri.fromFile(target))
-    }
-
-    private fun displayNameOf(uri: Uri): String {
-        if (uri.scheme == "content") {
-            runCatching {
-                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                    ?.use { cursor ->
-                        if (cursor.moveToFirst() && !cursor.isNull(0)) return cursor.getString(0)
-                    }
-            }
-        }
-        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "shared-file"
-    }
-
-    private fun uniqueIn(dir: File, name: String): File {
-        var candidate = File(dir, name)
-        var counter = 2
-        while (candidate.exists()) {
-            val dot = name.lastIndexOf('.')
-            val base = if (dot > 0) name.substring(0, dot) else name
-            val ext = if (dot > 0) name.substring(dot) else ""
-            candidate = File(dir, "$base ($counter)$ext")
-            counter++
-        }
-        return candidate
     }
 }

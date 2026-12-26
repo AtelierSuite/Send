@@ -55,6 +55,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,9 +90,12 @@ fun MainScreen(
     stagedShare: OutboxRepository.StagedShare?,
     statusMessages: SharedFlow<String>,
     onSendFiles: (Peer, List<Uri>) -> Unit,
+    /** Files picked for a device that has left the list: kept until another is tapped. */
+    onHoldFiles: (List<Uri>) -> Unit,
     internetEnabled: Boolean,
     onOtherDevice: () -> Unit,
     onSendStaged: (Peer) -> Unit,
+    onSendDirectShare: (Peer, String) -> Unit,
     onDismissStaged: () -> Unit,
     onCancelTransfer: (TransferId) -> Unit,
     onDismissTransfer: (TransferId) -> Unit,
@@ -107,29 +111,36 @@ fun MainScreen(
 
     var pickerPeer by remember { mutableStateOf<Peer?>(null) }
 
-    var launchTarget by remember { mutableStateOf<Peer?>(null) }
+    // Survives the activity being reclaimed while the picker is in front.
+    var launchTargetRid by rememberSaveable { mutableStateOf<String?>(null) }
+    val onPicked = { uris: List<Uri> ->
+        val peer = peers.firstOrNull { it.rid == launchTargetRid }
+        launchTargetRid = null
+        if (uris.isNotEmpty()) {
+            if (peer != null) onSendFiles(peer, uris) else onHoldFiles(uris)
+        }
+    }
 
     val mediaPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia()
-    ) { uris ->
-        launchTarget?.let { peer -> if (uris.isNotEmpty()) onSendFiles(peer, uris) }
-        launchTarget = null
-    }
+        ActivityResultContracts.PickMultipleVisualMedia(),
+        onPicked,
+    )
     val documentPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        launchTarget?.let { peer -> if (uris.isNotEmpty()) onSendFiles(peer, uris) }
-        launchTarget = null
-    }
+        ActivityResultContracts.OpenMultipleDocuments(),
+        onPicked,
+    )
 
-    // The display-name fallback exists because a fresh row has no DeviceID until it connects.
+    // A fresh row has no DeviceID, and its name proves nothing: it only picks which row to
+    // dial, and the dial is pinned to the chosen device's key. Two matches wait for a tap.
     LaunchedEffect(stagedShare, peers) {
         val share = stagedShare ?: return@LaunchedEffect
         val alive = peers.filterNot { it.isStale }
-        val target = share.targetDeviceId
-            ?.let { id -> alive.firstOrNull { it.peerId == id } }
-            ?: share.targetDisplayName?.let { name -> alive.firstOrNull { it.displayName == name } }
-        target?.let(onSendStaged)
+        val deviceId = share.targetDeviceId ?: return@LaunchedEffect
+        val target = alive.firstOrNull { it.peerId == deviceId }
+            ?: alive.singleOrNull {
+                it.peerId == null && it.address != null && it.displayName == share.targetDisplayName
+            }
+        target?.let { onSendDirectShare(it, deviceId) }
     }
 
     Scaffold(
@@ -243,7 +254,7 @@ fun MainScreen(
                         label = stringResource(R.string.action_photos_and_videos),
                         onClick = {
                             pickerPeer = null
-                            launchTarget = peer
+                            launchTargetRid = peer.rid
                             mediaPicker.launch(
                                 PickVisualMediaRequest(
                                     ActivityResultContracts.PickVisualMedia.ImageAndVideo
@@ -256,7 +267,7 @@ fun MainScreen(
                         label = stringResource(R.string.action_files),
                         onClick = {
                             pickerPeer = null
-                            launchTarget = peer
+                            launchTargetRid = peer.rid
                             documentPicker.launch(arrayOf("*/*"))
                         },
                     )

@@ -7,10 +7,6 @@
     xmlns:loc="using:Wooosh.Localization"
     mc:Ignorable="d">
 
-    <Page.Resources>
-        <loc:LocalizeConverter x:Key="Localize" />
-    </Page.Resources>
-
     <ScrollViewer>
         <StackPanel Margin="24" MaxWidth="720" Spacing="24">
 

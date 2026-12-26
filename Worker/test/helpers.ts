@@ -51,7 +51,6 @@ export async function issue(opts: {
   curve: "P-256" | "P-384";
   issuer?: { cn: string; keys: CryptoKeyPair; curve: "P-256" | "P-384" };
   extensions?: Array<[string, Uint8Array]>;
-  notAfter?: Date;
   /** Certify this key pair instead of generating one. */
   keys?: CryptoKeyPair;
 }): Promise<Issued> {
@@ -68,7 +67,7 @@ export async function issue(opts: {
     int(crypto.getRandomValues(new Uint8Array(8))),
     sigAlg,
     name(signer.cn),
-    seq(utcTime(new Date(Date.now() - 3600_000)), utcTime(opts.notAfter ?? new Date(Date.now() + 86400_000))),
+    seq(utcTime(new Date(Date.now() - 3600_000)), utcTime(new Date(Date.now() + 86400_000))),
     name(opts.cn),
     await spkiOf(keys.publicKey),
     ...exts,
@@ -89,7 +88,7 @@ export function fromHex(h: string): Uint8Array {
   return new Uint8Array(h.match(/../g)!.map((x) => parseInt(x, 16)));
 }
 
-/** Minimal CBOR encoder: maps with text keys, arrays, byte and text strings, small uints. */
+/** Minimal CBOR encoder: maps with text keys, arrays, byte and text strings. */
 export function cbor(v: unknown): Uint8Array {
   const head = (major: number, n: number) =>
     n < 24
@@ -102,7 +101,6 @@ export function cbor(v: unknown): Uint8Array {
     const b = utf8(v);
     return concat(head(3, b.length), b);
   }
-  if (typeof v === "number") return head(0, v);
   if (Array.isArray(v)) return concat(head(4, v.length), ...v.map(cbor));
   const entries = Object.entries(v as Record<string, unknown>);
   return concat(head(5, entries.length), ...entries.flatMap(([k, x]) => [cbor(k), cbor(x)]));

@@ -8,10 +8,10 @@ use crate::conn::{Conn, ConnErr, ReadErr, RecvStream, SendStream};
 use crate::control::{FileMeta, Msg, ResumeHave, StreamHeader, MAX_FRAME, PROTOCOL_VERSION};
 use crate::error::{close_codes, WoooshError};
 use crate::identity::{self, Identity};
-use crate::inet::{self, NetTicket, TicketPending};
+use crate::inet::{self, NetTicket};
 use crate::rendezvous::{self, Admission, QuicRole, Role, RoomConn};
 use crate::ledger::{rehash_prefix, Ledger, LedgerFile};
-use crate::pairing::{self, QrPayload, QrPending};
+use crate::pairing::{self, PendingToken, QrPayload};
 use crate::sanitize;
 use crate::transport;
 use crate::trust::TrustStore;
@@ -81,17 +81,33 @@ struct RuntimeCfg {
     visibility: Visibility,
 }
 
+#[derive(Clone)]
+struct TicketAuth {
+    ticket_id: String,
+    published: bool,
+}
+
+struct PendingTicket {
+    token: PendingToken,
+    ticket_id: String,
+}
+
+struct PairWaiter {
+    tx: oneshot::Sender<bool>,
+    ticket_id: Option<String>,
+}
+
 pub struct Peer {
     pub conn: Conn,
     pub pubkey: [u8; 32],
     pub device_id: String,
     pub trusted: AtomicBool,
-    /// Redeemed ticket (§9.4): one session, never persisted. The only gate to
-    /// file data for an unpinned internet peer.
-    pub ticket_authorized: AtomicBool,
+    ticket_auth: Mutex<Option<TicketAuth>>,
     pub dn: Mutex<String>,
     /// Peer's HELLO `dt` (PROTOCOL.md §4.1), verbatim wire string.
     pub dt: Mutex<String>,
+    /// Set while this device waits for a reply to a token it presented here.
+    pair_waiter: Mutex<Option<PairWaiter>>,
     out_tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -106,6 +122,19 @@ impl Peer {
 
     fn fingerprint(&self) -> String {
         identity::fingerprint_phrase_for(&self.pubkey)
+    }
+
+    fn is_ticket_authorized(&self) -> bool {
+        self.ticket_auth.lock().unwrap().is_some()
+    }
+
+    fn redeemed_ticket_id(&self) -> Option<String> {
+        self.ticket_auth
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|auth| !auth.published)
+            .map(|auth| auth.ticket_id.clone())
     }
 }
 
@@ -409,7 +438,7 @@ struct Inner {
     /// Tests only: never take a direct path.
     force_relay: AtomicBool,
     admission: Admission,
-    ticket_pending: Mutex<Option<TicketPending>>,
+    ticket_pending: Mutex<Option<PendingTicket>>,
     /// The published ticket's session while it is still being set up.
     ticket_task: Mutex<Option<tokio::task::AbortHandle>>,
     local_addr: SocketAddr,
@@ -418,8 +447,7 @@ struct Inner {
     staging: PathBuf,
     events: std::sync::mpsc::Sender<CoreEvent>,
     peers: Mutex<HashMap<String, Arc<Peer>>>,
-    qr_pending: Mutex<Option<QrPending>>,
-    qr_waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    qr_pending: Mutex<Option<PendingToken>>,
     sas: Mutex<HashMap<String, SasState>>,
     sends: Mutex<HashMap<[u8; 16], Arc<SendTransfer>>>,
     // A late resume can follow completion if the shell missed DONE.
@@ -558,12 +586,7 @@ fn is_private(ip: &IpAddr) -> bool {
 /// the bind address makes truthful.
 fn pairing_hints(bind_ip: IpAddr, lan_ips: &[IpAddr], port: u16) -> Vec<String> {
     let mut hints: Vec<String> = Vec::new();
-    let mut push = |ip: IpAddr| {
-        let h = SocketAddr::new(ip, port).to_string();
-        if !hints.contains(&h) {
-            hints.push(h);
-        }
-    };
+    let mut push = |ip: IpAddr| hints.push(SocketAddr::new(ip, port).to_string());
     if bind_ip.is_unspecified() {
         let mut lan: Vec<IpAddr> = lan_ips
             .iter()
@@ -579,14 +602,8 @@ fn pairing_hints(bind_ip: IpAddr, lan_ips: &[IpAddr], port: u16) -> Vec<String> 
             .collect();
         // Stable: keeps the default route ahead within each group.
         lan.sort_by_key(|ip| !is_private(ip));
-        let mut seen: Vec<IpAddr> = Vec::new();
-        lan.retain(|ip| {
-            let first = !seen.contains(ip);
-            if first {
-                seen.push(*ip);
-            }
-            first
-        });
+        let mut seen = HashSet::new();
+        lan.retain(|ip| seen.insert(*ip));
         for ip in lan.into_iter().take(MAX_QR_LAN_HINTS) {
             push(ip);
         }
@@ -636,7 +653,6 @@ impl Engine {
             ticket_pending: Mutex::new(None),
             ticket_task: Mutex::new(None),
             qr_pending: Mutex::new(None),
-            qr_waiters: Mutex::new(HashMap::new()),
             sas: Mutex::new(HashMap::new()),
             sends: Mutex::new(HashMap::new()),
             completed_sends: Mutex::new(VecDeque::new()),
@@ -713,7 +729,7 @@ impl Engine {
     }
 
     pub fn begin_pairing_qr(&self) -> String {
-        let (pending, token) = QrPending::new();
+        let (pending, token) = PendingToken::new();
         *self.inner.qr_pending.lock().unwrap() = Some(pending);
         let hints = pairing_hints(
             self.inner.local_addr.ip(),
@@ -764,7 +780,7 @@ impl Engine {
             .await
             .map_err(|e| PairFailure::new(e, Some(key)))?;
 
-        self.redeem_pair_token(peer, qr.token, key).await
+        self.redeem_pair_token(peer, qr.token, key, None).await
     }
 
     /// §4.2 steps 3–4; LAN QR and internet tickets must never drift apart.
@@ -773,13 +789,10 @@ impl Engine {
         peer: Arc<Peer>,
         token: [u8; 32],
         key: [u8; 32],
+        ticket_id: Option<String>,
     ) -> Result<String, PairFailure> {
         let (tx, rx) = oneshot::channel();
-        self.inner
-            .qr_waiters
-            .lock()
-            .unwrap()
-            .insert(peer.device_id.clone(), tx);
+        *peer.pair_waiter.lock().unwrap() = Some(PairWaiter { tx, ticket_id });
         peer.send_msg(Msg::PairRequest { token: Some(token.to_vec()) });
         // A rejecting peer's close discards the buffered PAIR_REJECT frame, so
         // race the two or a rejection reads as a timeout.
@@ -791,9 +804,9 @@ impl Engine {
             }
         })
         .await;
-        // A leftover waiter would be resolved by a later reply on this id.
+        // A leftover waiter would be resolved by a later reply.
         if !matches!(outcome, Ok(Ok(Ok(_)))) {
-            self.inner.qr_waiters.lock().unwrap().remove(&peer.device_id);
+            peer.pair_waiter.lock().unwrap().take();
         }
         match outcome {
             Ok(Ok(Ok(true))) => Ok(peer.device_id.clone()),
@@ -826,8 +839,11 @@ impl Engine {
         self.end_internet_ticket();
         let room_id: [u8; 16] = rand::random();
         let room = RoomConn::open(&base, &room_id, Role::Pub, &self.inner.admission).await?;
-        let (pending, token) = TicketPending::new();
-        *self.inner.ticket_pending.lock().unwrap() = Some(pending);
+        let (pending, token) = PendingToken::new();
+        *self.inner.ticket_pending.lock().unwrap() = Some(PendingTicket {
+            token: pending,
+            ticket_id: hex::encode(room_id),
+        });
         let inner = self.inner.clone();
         let opts = inner.session_options(inet::TICKET_TTL);
         let task = tokio::spawn(async move {
@@ -957,7 +973,7 @@ impl Engine {
             return Err(PairFailure::new(WoooshError::KeyChanged, Some(key)));
         }
         let peer = self.inner.clone().run_connection(conn, true).await.map_err(fail)?;
-        self.redeem_pair_token(peer, t.token, key).await
+        self.redeem_pair_token(peer, t.token, key, Some(hex::encode(t.room))).await
     }
 
     pub async fn connect_peer(
@@ -965,7 +981,7 @@ impl Engine {
         addr: &str,
         expected_pubkey: Option<[u8; 32]>,
     ) -> Result<String, WoooshError> {
-        let peer = self.inner.connect_to(addr, expected_pubkey, false).await?;
+        let peer = self.inner.connect_to(addr, expected_pubkey).await?;
         Ok(peer.device_id.clone())
     }
 
@@ -1226,10 +1242,9 @@ impl Inner {
         self: &Arc<Self>,
         addr: &str,
         expected_pubkey: Option<[u8; 32]>,
-        qr_context: bool,
     ) -> Result<Arc<Peer>, WoooshError> {
         let conn = self
-            .connect_quic(addr, expected_pubkey, qr_context, CONNECT_TIMEOUT)
+            .connect_quic(addr, expected_pubkey, false, CONNECT_TIMEOUT)
             .await?;
         self.clone().run_connection(conn, true).await
     }
@@ -1438,7 +1453,7 @@ impl Inner {
             let invited = if conn.is_internet() {
                 self.ticket_pending.lock().unwrap().is_some()
             } else {
-                self.qr_pending.lock().unwrap().as_ref().is_some_and(QrPending::is_live)
+                self.qr_pending.lock().unwrap().as_ref().is_some_and(PendingToken::is_live)
             };
             if matches!(vis, Visibility::PairedOnly) && !invited {
                 conn.close(close_codes::PAIRING_REQUIRED, b"PAIRING_REQUIRED");
@@ -1464,9 +1479,10 @@ impl Inner {
             pubkey,
             device_id: device_id.clone(),
             trusted: AtomicBool::new(trusted),
-            ticket_authorized: AtomicBool::new(false),
+            ticket_auth: Mutex::new(None),
             dn: Mutex::new(peer_dn.clone()),
             dt: Mutex::new(peer_dt.clone()),
+            pair_waiter: Mutex::new(None),
             out_tx,
         });
         self.peers.lock().unwrap().insert(device_id.clone(), peer.clone());
@@ -1550,32 +1566,42 @@ impl Inner {
 
             Msg::PairRequest { token: Some(token) } => {
                 // A token only redeems on the transport it was issued for.
-                let ok = if peer.conn.is_internet() {
-                    let mut pending = self.ticket_pending.lock().unwrap();
-                    let ok = pending.as_mut().map(|p| p.redeem(&token)).unwrap_or(false);
-                    if ok {
-                        *pending = None;
-                    }
-                    ok
-                } else {
-                    let mut pending = self.qr_pending.lock().unwrap();
-                    let ok = pending.as_mut().map(|p| p.redeem(&token)).unwrap_or(false);
-                    if ok {
-                        *pending = None;
-                    }
-                    ok
-                };
-                if ok {
-                    if peer.conn.is_internet() {
-                        // §9.4: one session, nothing written to the trust store.
-                        peer.ticket_authorized.store(true, Ordering::SeqCst);
+                if peer.conn.is_internet() {
+                    let redeemed_id = {
+                        let mut pending = self.ticket_pending.lock().unwrap();
+                        if pending.as_mut().is_some_and(|p| p.token.redeem(&token)) {
+                            pending.take().map(|p| p.ticket_id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ticket_id) = redeemed_id {
+                        *peer.ticket_auth.lock().unwrap() = Some(TicketAuth {
+                            ticket_id: ticket_id.clone(),
+                            published: true,
+                        });
                         peer.send_msg(Msg::PairAccept);
                         self.emit(CoreEvent::TicketRedeemed {
                             peer_id: peer.device_id.clone(),
                             peer_pubkey: peer.pubkey.to_vec(),
                             device_name: peer.dn.lock().unwrap().clone(),
+                            ticket_id,
+                            published: true,
                         });
                     } else {
+                        peer.send_msg(Msg::PairReject);
+                        peer.conn.close(close_codes::TOKEN_INVALID, b"TOKEN_INVALID");
+                    }
+                } else {
+                    let ok = {
+                        let mut pending = self.qr_pending.lock().unwrap();
+                        let ok = pending.as_mut().map(|p| p.redeem(&token)).unwrap_or(false);
+                        if ok {
+                            *pending = None;
+                        }
+                        ok
+                    };
+                    if ok {
                         let dn = self.pin_peer(peer)?;
                         peer.send_msg(Msg::PairAccept);
                         self.emit(CoreEvent::PairingResult {
@@ -1585,39 +1611,47 @@ impl Inner {
                             success: true,
                             message: Some(dn),
                         });
+                    } else {
+                        peer.send_msg(Msg::PairReject);
+                        peer.conn.close(close_codes::TOKEN_INVALID, b"TOKEN_INVALID");
                     }
-                } else {
-                    peer.send_msg(Msg::PairReject);
-                    peer.conn.close(close_codes::TOKEN_INVALID, b"TOKEN_INVALID");
                 }
             }
             Msg::PairRequest { token: None } => {
                 let code = transport::derive_sas(&peer.conn)?;
                 self.new_sas_entry(peer, code);
             }
-            Msg::PairAccept if peer.conn.is_internet() => {
-                // Symmetric with the publisher: one-shot, no trust written.
-                peer.ticket_authorized.store(true, Ordering::SeqCst);
-                if let Some(tx) = self.qr_waiters.lock().unwrap().remove(&peer.device_id) {
-                    let _ = tx.send(true);
+            Msg::PairAccept => {
+                let Some(waiter) = peer.pair_waiter.lock().unwrap().take() else {
+                    if !trusted {
+                        self.untrusted_violation(peer, "PAIR_ACCEPT");
+                    }
+                    return Ok(());
+                };
+                if !peer.conn.is_internet() {
+                    let dn = self.pin_peer(peer)?;
+                    let _ = waiter.tx.send(true);
+                    self.emit(CoreEvent::PairingResult {
+                        peer_id: peer.device_id.clone(),
+                        peer_pubkey: peer.pubkey.to_vec(),
+                        fingerprint: peer.fingerprint(),
+                        success: true,
+                        message: Some(dn),
+                    });
+                    return Ok(());
                 }
+                let ticket_id = waiter.ticket_id.unwrap_or_default();
+                *peer.ticket_auth.lock().unwrap() = Some(TicketAuth {
+                    ticket_id: ticket_id.clone(),
+                    published: false,
+                });
+                let _ = waiter.tx.send(true);
                 self.emit(CoreEvent::TicketRedeemed {
                     peer_id: peer.device_id.clone(),
                     peer_pubkey: peer.pubkey.to_vec(),
                     device_name: peer.dn.lock().unwrap().clone(),
-                });
-            }
-            Msg::PairAccept => {
-                let dn = self.pin_peer(peer)?;
-                if let Some(tx) = self.qr_waiters.lock().unwrap().remove(&peer.device_id) {
-                    let _ = tx.send(true);
-                }
-                self.emit(CoreEvent::PairingResult {
-                    peer_id: peer.device_id.clone(),
-                    peer_pubkey: peer.pubkey.to_vec(),
-                    fingerprint: peer.fingerprint(),
-                    success: true,
-                    message: Some(dn),
+                    ticket_id,
+                    published: false,
                 });
             }
             Msg::PairConfirm => {
@@ -1637,8 +1671,8 @@ impl Inner {
             }
             Msg::PairReject => {
                 self.sas.lock().unwrap().remove(&peer.device_id);
-                if let Some(tx) = self.qr_waiters.lock().unwrap().remove(&peer.device_id) {
-                    let _ = tx.send(false);
+                if let Some(waiter) = peer.pair_waiter.lock().unwrap().take() {
+                    let _ = waiter.tx.send(false);
                 }
                 self.emit(CoreEvent::PairingResult {
                     peer_id: peer.device_id.clone(),
@@ -1652,7 +1686,7 @@ impl Inner {
             Msg::Offer { tid, files, .. } => {
                 let vis = self.cfg.lock().unwrap().visibility.clone();
                 // §9.4: `trusted` is false even for a legitimate transfer.
-                let invited = peer.ticket_authorized.load(Ordering::SeqCst);
+                let invited = peer.is_ticket_authorized();
                 if !trusted && !invited && !matches!(vis, Visibility::Everyone) {
                     peer.conn.close(close_codes::PAIRING_REQUIRED, b"PAIRING_REQUIRED");
                     return Ok(());
@@ -2000,6 +2034,7 @@ impl Inner {
             fingerprint: peer.fingerprint(),
             files: offered,
             total_bytes: total,
+            ticket_id: peer.redeemed_ticket_id(),
         });
         Ok(())
     }
@@ -2072,29 +2107,8 @@ impl Inner {
         }
         *rt.accepted.lock().unwrap() = Some(valid.iter().copied().collect());
         if !valid.is_empty() {
-            let (files, total): (Vec<OfferedFile>, u64) = {
-                let states = rt.files.lock().unwrap();
-                let files: Vec<OfferedFile> = valid
-                    .iter()
-                    .filter_map(|fid| states.get(fid))
-                    .map(|s| OfferedFile {
-                        fid: s.meta.fid,
-                        name: s.safe_name.clone(),
-                        rel_path: s.safe_rel.as_ref().map(|p| p.to_string_lossy().to_string()),
-                        size: s.meta.size,
-                        mime: s.meta.mime.clone(),
-                    })
-                    .collect();
-                let total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
-                (files, total)
-            };
-            self.emit(CoreEvent::TransferStarted {
-                transfer_id: tid_hex(&tid),
-                peer_id: rt.peer_id.clone(),
-                direction: TransferDirection::Receive,
-                files,
-                total_bytes: total,
-            });
+            let states = rt.files.lock().unwrap();
+            self.emit_receive_started(&rt, valid.iter().filter_map(|fid| states.get(fid)));
         }
         if valid.is_empty() {
             self.remove_recv(&rt);
@@ -2232,26 +2246,8 @@ impl Inner {
         }
         {
             let states = rt.files.lock().unwrap();
-            let files: Vec<OfferedFile> = states
-                .values()
-                .filter(|s| !s.done)
-                .map(|s| OfferedFile {
-                    fid: s.meta.fid,
-                    name: s.safe_name.clone(),
-                    rel_path: s.safe_rel.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    size: s.meta.size,
-                    mime: s.meta.mime.clone(),
-                })
-                .collect();
-            if !files.is_empty() {
-                let total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
-                self.emit(CoreEvent::TransferStarted {
-                    transfer_id: tid_hex(&tid),
-                    peer_id: rt.peer_id.clone(),
-                    direction: TransferDirection::Receive,
-                    files,
-                    total_bytes: total,
-                });
+            if states.values().any(|s| !s.done) {
+                self.emit_receive_started(&rt, states.values().filter(|s| !s.done));
             }
         }
         // Offset zero makes completed empty files indistinguishable from
@@ -2464,7 +2460,7 @@ impl Inner {
             {
                 since_progress = 0;
                 last_progress = Instant::now();
-                self.emit_progress(rt, fid, written, size);
+                self.emit_progress(&rt.tid, &rt.started_at, &rt.bytes_this_attempt, fid, written, size);
             }
         };
 
@@ -2487,7 +2483,7 @@ impl Inner {
                     if due {
                         let _ = rt.flush_ledger().await;
                     }
-                    self.emit_progress(rt, fid, size, size);
+                    self.emit_progress(&rt.tid, &rt.started_at, &rt.bytes_this_attempt, fid, size, size);
                     self.emit(CoreEvent::FileReady {
                         transfer_id: tid_hex(&rt.tid),
                         file_id: fid,
@@ -2527,13 +2523,21 @@ impl Inner {
         }
     }
 
-    fn emit_progress(&self, rt: &RecvTransfer, fid: u32, bytes: u64, total: u64) {
-        let elapsed = rt.started_at.lock().unwrap().elapsed().as_secs_f64();
-        let attempt = rt.bytes_this_attempt.load(Ordering::SeqCst);
+    fn emit_progress(
+        &self,
+        tid: &[u8; 16],
+        started_at: &Mutex<Instant>,
+        attempt: &AtomicU64,
+        fid: u32,
+        bytes: u64,
+        total: u64,
+    ) {
+        let elapsed = started_at.lock().unwrap().elapsed().as_secs_f64();
+        let attempt = attempt.load(Ordering::SeqCst);
         let rate = if elapsed > 0.0 { attempt as f64 / elapsed } else { 0.0 };
         let eta = if rate > 0.0 { ((total - bytes) as f64 / rate) as u64 } else { 0 };
         self.emit(CoreEvent::Progress {
-            transfer_id: tid_hex(&rt.tid),
+            transfer_id: tid_hex(tid),
             file_id: fid,
             bytes_done: bytes,
             total_bytes: total,
@@ -2681,7 +2685,7 @@ impl Inner {
         // §9.4: the redeemed token is the gate, since `trusted` is false.
         // Without it, anyone who learned the endpoint id gets the files.
         if peer.conn.is_internet()
-            && !peer.ticket_authorized.load(Ordering::SeqCst)
+            && !peer.is_ticket_authorized()
             && !peer.trusted.load(Ordering::SeqCst)
         {
             return Err(WoooshError::Protocol(
@@ -2809,14 +2813,37 @@ impl Inner {
             return Err(WoooshError::Protocol("invalid file in DECISION".into()));
         }
         *st.started_at.lock().unwrap() = Instant::now();
-        self.emit_transfer_started(st, TransferDirection::Send, &accepted);
+        self.emit_transfer_started(st, &accepted);
         self.stream_files(st, peer, &accepted).await
+    }
+
+    fn emit_receive_started<'a>(
+        &self,
+        rt: &RecvTransfer,
+        states: impl Iterator<Item = &'a RecvFileState>,
+    ) {
+        let files: Vec<OfferedFile> = states
+            .map(|s| OfferedFile {
+                fid: s.meta.fid,
+                name: s.safe_name.clone(),
+                rel_path: s.safe_rel.as_ref().map(|p| p.to_string_lossy().to_string()),
+                size: s.meta.size,
+                mime: s.meta.mime.clone(),
+            })
+            .collect();
+        let total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
+        self.emit(CoreEvent::TransferStarted {
+            transfer_id: tid_hex(&rt.tid),
+            peer_id: rt.peer_id.clone(),
+            direction: TransferDirection::Receive,
+            files,
+            total_bytes: total,
+        });
     }
 
     fn emit_transfer_started(
         &self,
         st: &SendTransfer,
-        direction: TransferDirection,
         accepted: &[u32],
     ) {
         let files: Vec<OfferedFile> = accepted
@@ -2834,7 +2861,7 @@ impl Inner {
         self.emit(CoreEvent::TransferStarted {
             transfer_id: tid_hex(&st.tid),
             peer_id: st.peer_id.clone(),
-            direction,
+            direction: TransferDirection::Send,
             files,
             total_bytes: total,
         });
@@ -2887,7 +2914,7 @@ impl Inner {
                 done.entry(fid).or_insert((true, None));
             }
         }
-        self.emit_transfer_started(&st, TransferDirection::Send, &accepted);
+        self.emit_transfer_started(&st, &accepted);
         self.stream_files(&st, &peer, &accepted).await
     }
 
@@ -3058,18 +3085,7 @@ impl Inner {
         }
         let mut remaining = size - off;
         let emit_progress = |sent: u64| {
-            let elapsed = st.started_at.lock().unwrap().elapsed().as_secs_f64();
-            let attempt = st.bytes_this_attempt.load(Ordering::SeqCst);
-            let rate = if elapsed > 0.0 { attempt as f64 / elapsed } else { 0.0 };
-            let eta = if rate > 0.0 { ((size - sent) as f64 / rate) as u64 } else { 0 };
-            self.emit(CoreEvent::Progress {
-                transfer_id: tid_hex(&st.tid),
-                file_id: fid,
-                bytes_done: sent,
-                total_bytes: size,
-                rate_bps: rate as u64,
-                eta_secs: eta,
-            });
+            self.emit_progress(&st.tid, &st.started_at, &st.bytes_this_attempt, fid, sent, size)
         };
         let mut sent = off;
         let mut since_progress = 0u64;

@@ -26,7 +26,6 @@ final class PeerRegistry {
                 displayName: displayName,
                 deviceKind: deviceKind,
                 coreDeviceType: nil,
-                discoveredAt: .now,
                 isStale: false
             ))
         }
@@ -73,7 +72,6 @@ final class PeerRegistry {
             displayName: displayName.isEmpty ? L.t("peer_unnamed") : displayName,
             deviceKind: nil,
             coreDeviceType: deviceType,
-            discoveredAt: .now,
             isStale: false,
             corePeerID: peerID,
             knownDeviceID: peerID,

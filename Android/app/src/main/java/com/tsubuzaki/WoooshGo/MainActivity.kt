@@ -159,7 +159,6 @@ private fun AppRoot(viewModel: MainViewModel) {
             BackHandler { screen = Screen.MAIN }
             LaunchedEffect(Unit) {
                 viewModel.ticketRedeemed.collect {
-                    viewModel.ticketRedemptionHandled()
                     screen = Screen.MAIN
                 }
             }
@@ -202,11 +201,17 @@ private fun AppRoot(viewModel: MainViewModel) {
                         viewModel.sendToPeer(peer, uris)
                     }
                 },
+                onHoldFiles = viewModel::holdFiles,
                 internetEnabled = settings?.internetEnabled != false,
                 onOtherDevice = { screen = Screen.OTHER_DEVICE },
                 onSendStaged = { peer ->
                     withTransferPermissions(includeStorage = false) {
                         viewModel.sendStaged(peer)
+                    }
+                },
+                onSendDirectShare = { peer, deviceId ->
+                    withTransferPermissions(includeStorage = false) {
+                        viewModel.sendDirectShare(peer, deviceId)
                     }
                 },
                 onDismissStaged = viewModel::dismissStaged,

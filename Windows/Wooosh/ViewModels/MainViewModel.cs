@@ -172,14 +172,13 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
         try
         {
-            var finalPath = await Task.Run(
-                () => StorageRouter.RouteToDownloads(ready.StagedPath, name));
-            _dispatcher.TryEnqueue(() => transfer?.ApplyStored(ready.FileId, finalPath));
+            await Task.Run(() => StorageRouter.RouteToDownloads(ready.StagedPath, name));
+            _dispatcher.TryEnqueue(() => transfer?.ApplyStored());
         }
         catch (Exception e)
         {
             System.Diagnostics.Debug.WriteLine($"[Wooosh] routing {name} failed: {e.Message}");
-            _dispatcher.TryEnqueue(() => transfer?.ApplyStoreFailure(ready.FileId));
+            _dispatcher.TryEnqueue(() => transfer?.ApplyStoreFailure());
         }
     }
 

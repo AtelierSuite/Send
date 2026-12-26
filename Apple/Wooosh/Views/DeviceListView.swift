@@ -105,6 +105,10 @@ struct DeviceListView: View {
             #endif
         }
         #endif
+        .onChange(of: model.pairingPhase) { _, phase in
+            // With its sheet already closed, nothing else would clear the hand-off.
+            if phase == .redeemed, !showingPairSheet, !showingOtherDevice { model.resetPairingPhase() }
+        }
         .onChange(of: model.keyChangeWarning) { _, warning in
             showingKeyChangedAlert = warning != nil
         }

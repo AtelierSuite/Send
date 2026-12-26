@@ -95,25 +95,28 @@ public sealed class DnssdBrowser : IDisposable
         {
             while (await timer.WaitForNextTickAsync(cancellationToken))
             {
-                var found = await DeviceInformation.FindAllAsync(
-                    Query,
-                    RequestedProperties,
-                    DeviceInformationKind.AssociationEndpointService);
-
-                foreach (var info in found)
+                try
                 {
-                    Ingest(info.Name, info.Properties);
+                    var found = await DeviceInformation.FindAllAsync(
+                        Query,
+                        RequestedProperties,
+                        DeviceInformationKind.AssociationEndpointService);
+
+                    foreach (var info in found)
+                    {
+                        Ingest(info.Name, info.Properties);
+                    }
+                }
+                catch (Exception e)
+                {
+                    // A failed scan must not kill the loop; the next tick tries again.
+                    Debug.WriteLine($"[Wooosh] mDNS scan failed: {e.Message}");
                 }
             }
         }
         catch (OperationCanceledException)
         {
             // Stop() was called.
-        }
-        catch (Exception e)
-        {
-            // A failed scan must not kill the loop; the next tick tries again.
-            Debug.WriteLine($"[Wooosh] mDNS scan failed: {e.Message}");
         }
     }
 

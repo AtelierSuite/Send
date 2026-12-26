@@ -6,10 +6,11 @@ import com.tsubuzaki.WoooshGo.core.CoreConfig
 import com.tsubuzaki.WoooshGo.core.CoreVisibility
 import com.tsubuzaki.WoooshGo.core.RealCore
 import com.tsubuzaki.WoooshGo.core.WoooshCore
+import com.tsubuzaki.WoooshGo.core.outboxRoot
+import com.tsubuzaki.WoooshGo.core.shareStagingRoot
 import com.tsubuzaki.WoooshGo.discovery.DiscoveryController
 import com.tsubuzaki.WoooshGo.identity.IdentityManager
 import com.tsubuzaki.WoooshGo.pairing.PairingManager
-import com.tsubuzaki.WoooshGo.peers.DeviceType
 import com.tsubuzaki.WoooshGo.settings.SettingsRepository
 import com.tsubuzaki.WoooshGo.settings.Visibility
 import com.tsubuzaki.WoooshGo.share.OutboxRepository
@@ -55,6 +56,8 @@ class WoooshApplication : Application() {
             core,
             trustStore,
             connectPeer = { transferManager.connect(it) },
+            onRedeemStarted = transferManager::expectTicketOffer,
+            onRedeemAbandoned = transferManager::clearExpectedTicketOffer,
         ) { internetEnabled }
     }
 
@@ -73,6 +76,11 @@ class WoooshApplication : Application() {
     override fun onCreate() {
         super.onCreate()
 
+        // Listed before any activity runs, so a share staged from now on is never among them.
+        val leftovers = listOf(outboxRoot(this), shareStagingRoot(this))
+            .flatMap { it.listFiles().orEmpty().asList() }
+        appScope.launch(Dispatchers.IO) { leftovers.forEach { it.deleteRecursively() } }
+
         appScope.launch(Dispatchers.IO) {
             val settings = settingsRepository.settings.first()
             // App-private internal storage: staged bytes are unverified, trust is security state.
@@ -81,7 +89,7 @@ class WoooshApplication : Application() {
                 core.start(
                     CoreConfig(
                         displayName = settings.displayName,
-                        deviceType = deviceType(),
+                        deviceType = discovery.deviceType,
                         visibility = settings.visibility.toCore(),
                         stagingDir = stagingDir.absolutePath,
                         trustStorePath = File(filesDir, "trust/trust.json").absolutePath,
@@ -141,18 +149,6 @@ class WoooshApplication : Application() {
             }
         }
     }
-
-    override fun onTerminate() {
-        core.stop()
-        super.onTerminate()
-    }
-
-    private fun deviceType(): DeviceType =
-        if (resources.configuration.smallestScreenWidthDp >= 600) {
-            DeviceType.ANDROID_TABLET
-        } else {
-            DeviceType.ANDROID_PHONE
-        }
 
     private fun Visibility.toCore() = when (this) {
         Visibility.EVERYONE -> CoreVisibility.EVERYONE

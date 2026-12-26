@@ -3,7 +3,6 @@ package com.tsubuzaki.WoooshGo.core
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
-import android.provider.OpenableColumns
 import android.util.Log
 import com.tsubuzaki.WoooshGo.R
 import com.tsubuzaki.WoooshGo.identity.IdentityManager
@@ -15,7 +14,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -59,6 +60,10 @@ class RealCore(
 
     private val peerCache = ConcurrentHashMap<String, PeerRef>()
 
+    /** Folders holding only this app's copies of what is being sent. */
+    private val sendCopies = ConcurrentHashMap<TransferId, Set<File>>()
+    private val copyExpiryJobs = ConcurrentHashMap<TransferId, Job>()
+
     @Volatile
     private var started = false
 
@@ -79,6 +84,16 @@ class RealCore(
                         null
                     } ?: return
                     if (mapped !is CoreEvent.Progress) Log.i(TAG, "event: $mapped")
+                    when (mapped) {
+                        is CoreEvent.TransferStarted -> cancelCopyExpiry(mapped.transferId)
+                        is CoreEvent.TransferDone -> deleteCopies(mapped.transferId)
+                        is CoreEvent.TransferError -> if (mapped.resumable) {
+                            scheduleCopyExpiry(mapped.transferId)
+                        } else {
+                            deleteCopies(mapped.transferId)
+                        }
+                        else -> Unit
+                    }
                     if (trySend(mapped).isFailure) {
                         Log.w(TAG, "dropped core event (buffer full): $mapped")
                     }
@@ -92,7 +107,7 @@ class RealCore(
                         visibility = config.visibility.toFfi(),
                         stagingDir = config.stagingDir,
                         trustStorePath = config.trustStorePath,
-                        listenAddr = config.listenAddr,
+                        listenAddr = null,
                     ),
                     keyStore,
                     listener,
@@ -131,6 +146,8 @@ class RealCore(
     override fun stop() {
         if (!started) return
         started = false
+        copyExpiryJobs.values.forEach { it.cancel() }
+        copyExpiryJobs.clear()
         runCatching { ffi.stop() }.onFailure { Log.w(TAG, "core stop failed", it) }
     }
 
@@ -284,6 +301,7 @@ class RealCore(
                     publicKey = it.nodeId,
                     deviceName = it.deviceName,
                     expired = it.expired,
+                    ticketId = it.ticketId,
                 )
             }
 
@@ -314,24 +332,55 @@ class RealCore(
             }
         }
 
-    override suspend fun send(peerId: String, uris: List<Uri>): TransferId =
+    override suspend fun send(peerId: String, uris: List<Uri>): SentFiles =
         withContext(Dispatchers.IO) {
             // The core cannot read a ContentResolver, so content:// URIs are copied first.
-            val paths = materialise(uris)
-            if (paths.isEmpty()) throw CoreException(appContext.getString(R.string.error_files_unreadable))
-            try {
+            val outbox = File(outboxRoot(appContext), UUID.randomUUID().toString())
+            val paths = materialise(uris, outbox)
+            if (paths.isEmpty()) {
+                outbox.deleteRecursively()
+                throw CoreException(appContext.getString(R.string.error_files_unreadable))
+            }
+            val transferId = try {
                 ffi.send(peerId, paths)
             } catch (e: Throwable) {
+                outbox.deleteRecursively()
                 throw CoreException(userMessage(e), e)
             }
+            val shareStaging = shareStagingRoot(appContext)
+            sendCopies[transferId] = paths.mapNotNull { File(it).parentFile }
+                .filter { it == outbox || it.parentFile == shareStaging }
+                .toSet()
+            SentFiles(transferId, paths.size)
         }
+
+    private fun scheduleCopyExpiry(transferId: TransferId) {
+        if (!sendCopies.containsKey(transferId)) return
+        val job = scope.launch {
+            delay(RESUMABLE_COPY_RETENTION_MS)
+            deleteCopies(transferId)
+        }
+        copyExpiryJobs.put(transferId, job)?.cancel()
+    }
+
+    private fun cancelCopyExpiry(transferId: TransferId) {
+        copyExpiryJobs.remove(transferId)?.cancel()
+    }
+
+    private fun deleteCopies(transferId: TransferId) {
+        copyExpiryJobs.remove(transferId)?.cancel()
+        val folders = sendCopies.remove(transferId) ?: return
+        scope.launch(Dispatchers.IO) { folders.forEach { it.deleteRecursively() } }
+    }
 
     override fun respondToOffer(transferId: TransferId, acceptedFileIds: List<FileId>) {
         scope.launch(Dispatchers.IO) {
             runCatching { ffi.respondToOffer(transferId, acceptedFileIds) }
                 .onFailure { error ->
                     Log.w(TAG, "respondToOffer failed", error)
-                    _events.emit(CoreEvent.TransferError(transferId, userMessage(error), false))
+                    // The core keeps a failed offer open, so the sender would wait for an answer.
+                    runCatching { ffi.respondToOffer(transferId, emptyList()) }
+                    _events.emit(CoreEvent.TransferError(transferId, error.message.orEmpty(), false))
                 }
         }
     }
@@ -339,55 +388,29 @@ class RealCore(
     override fun cancel(transferId: TransferId) {
         scope.launch(Dispatchers.IO) {
             runCatching { ffi.cancel(transferId, null) }
-                .onFailure { Log.w(TAG, "cancel failed", it) }
+                .onFailure {
+                    Log.w(TAG, "cancel failed", it)
+                    deleteCopies(transferId)
+                }
         }
     }
 
     /** file:// items are used in place; content:// is copied. */
-    private fun materialise(uris: List<Uri>): List<String> {
-        if (uris.isEmpty()) return emptyList()
-        val outbox = File(appContext.filesDir, "outbox/${UUID.randomUUID()}")
-        return uris.mapNotNull { uri ->
-            when (uri.scheme) {
-                "file", null -> uri.path?.takeIf { File(it).isFile }
-                else -> runCatching {
-                    if (!outbox.isDirectory) outbox.mkdirs()
-                    val target = uniqueIn(outbox, displayNameOf(uri))
-                    appContext.contentResolver.openInputStream(uri)?.use { input ->
-                        target.outputStream().use { input.copyTo(it) }
-                    } ?: return@runCatching null
-                    target.absolutePath
-                }.getOrElse {
-                    Log.w(TAG, "could not stage $uri for sending", it)
-                    null
-                }
+    private fun materialise(uris: List<Uri>, outbox: File): List<String> = uris.mapNotNull { uri ->
+        when (uri.scheme) {
+            "file", null -> uri.path?.takeIf { File(it).isFile }
+            else -> runCatching {
+                if (!outbox.isDirectory) outbox.mkdirs()
+                val target = uniqueIn(outbox, appContext.contentResolver.displayNameOf(uri))
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    target.outputStream().use { input.copyTo(it) }
+                } ?: return@runCatching null
+                target.absolutePath
+            }.getOrElse {
+                Log.w(TAG, "could not stage $uri for sending", it)
+                null
             }
         }
-    }
-
-    private fun displayNameOf(uri: Uri): String {
-        runCatching {
-            appContext.contentResolver
-                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst() && !cursor.isNull(0)) return cursor.getString(0)
-                }
-        }
-        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-            ?: "shared-file"
-    }
-
-    private fun uniqueIn(dir: File, name: String): File {
-        var candidate = File(dir, name)
-        var counter = 2
-        while (candidate.exists()) {
-            val dot = name.lastIndexOf('.')
-            val base = if (dot > 0) name.substring(0, dot) else name
-            val ext = if (dot > 0) name.substring(dot) else ""
-            candidate = File(dir, "$base ($counter)$ext")
-            counter++
-        }
-        return candidate
     }
 
     private fun adapt(event: FfiEvent): CoreEvent? = when (event) {
@@ -411,7 +434,7 @@ class RealCore(
         is FfiEvent.PairingSas -> CoreEvent.PairingSas(peerRef(event.peerId), event.code)
 
         is FfiEvent.TicketRedeemed -> CoreEvent.TicketRedeemed(
-            PeerRef(
+            peer = PeerRef(
                 id = event.peerId,
                 displayName = event.deviceName.ifBlank { event.peerId },
                 fingerprint = fingerprintPhraseFor(event.peerPubkey).orEmpty(),
@@ -419,7 +442,9 @@ class RealCore(
                 paired = false,
                 publicKey = event.peerPubkey,
                 deviceType = peerCache[event.peerId]?.deviceType,
-            )
+            ),
+            ticketId = event.ticketId,
+            published = event.published,
         )
 
         is FfiEvent.PairingResult -> {
@@ -455,7 +480,7 @@ class RealCore(
                 deviceType = event.deviceType?.toApp(),
             )
             peerCache[event.peerId] = from
-            CoreEvent.IncomingOffer(event.transferId, from, event.files.map(::adaptFile))
+            CoreEvent.IncomingOffer(event.transferId, from, event.files.map(::adaptFile), event.ticketId)
         }
 
         is FfiEvent.TransferStarted -> CoreEvent.TransferStarted(
@@ -560,7 +585,6 @@ class RealCore(
 
     /** The core's exception detail strings are untranslatable and log-shaped, never copy. */
     private fun messageRes(error: Throwable): Int = when (error) {
-        is WoooshException.RelayFileTooLarge -> R.string.error_relay_file_too_large
         is WoooshException.RelayUnavailable -> R.string.error_relay_unavailable
         is WoooshException.RendezvousQuota -> R.string.error_internet_quota
         is WoooshException.RendezvousUnavailable, is WoooshException.RendezvousRetry ->
@@ -608,5 +632,6 @@ class RealCore(
         const val EVENT_BUFFER = 2048
         const val START_TIMEOUT_SECONDS = 15L
         const val PUBKEY_SIZE_BYTES = 32
+        const val RESUMABLE_COPY_RETENTION_MS = 3_600_000L
     }
 }

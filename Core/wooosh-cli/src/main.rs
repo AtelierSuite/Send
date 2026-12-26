@@ -2,6 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use hex::{decode as unhex, encode as hex};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -145,6 +146,25 @@ fn start_core(
     Ok((core, rx))
 }
 
+fn start_sender(
+    state_dir: &PathBuf,
+    name: &str,
+    staging: Option<PathBuf>,
+    files: &[PathBuf],
+    net: &NetCfg,
+) -> Result<(Arc<WoooshCore>, mpsc::Receiver<CoreEvent>)> {
+    if files.is_empty() {
+        bail!("no files to send");
+    }
+    for f in files {
+        if !f.exists() {
+            bail!("no such file: {}", f.display());
+        }
+    }
+    let staging = staging.unwrap_or_else(|| std::env::temp_dir().join("wooosh-cli-send-staging"));
+    start_core(state_dir, name, staging, None, Visibility::Everyone, net)
+}
+
 fn main() -> Result<()> {
     env_logger::init();
     let cli = Cli::parse();
@@ -199,21 +219,9 @@ fn main() -> Result<()> {
             println!("ticket:      {ticket}");
             println!("redeem with: wooosh-cli internet-redeem '{ticket}' <files...>");
             receive_loop(&core, &rx, &out, once)?;
-            return Ok(());
         }
         Cmd::InternetRedeem { ticket, files, staging } => {
-            if files.is_empty() {
-                bail!("no files to send");
-            }
-            for f in &files {
-                if !f.exists() {
-                    bail!("no such file: {}", f.display());
-                }
-            }
-            let staging =
-                staging.unwrap_or_else(|| std::env::temp_dir().join("wooosh-cli-send-staging"));
-            let (core, rx) =
-                start_core(&state_dir, &cli.name, staging, None, Visibility::Everyone, &relays)?;
+            let (core, rx) = start_sender(&state_dir, &cli.name, staging, &files, &relays)?;
             let info = wooosh_core::parse_internet_ticket(ticket.clone())?;
             println!(
                 "ticket for {} ({}), expired={}",
@@ -223,12 +231,7 @@ fn main() -> Result<()> {
             );
             let peer_id = core.redeem_ticket(ticket)?;
             println!("connected to {peer_id} over the internet");
-            let tid = core.send(
-                peer_id,
-                files.iter().map(|f| f.to_string_lossy().to_string()).collect(),
-            )?;
-            println!("transfer {tid} offered");
-            return send_loop(&core, &rx);
+            send_loop(&core, &rx, peer_id, &files)?;
         }
         Cmd::Receive { staging, out, listen, visibility, qr, once } => {
             let vis = match visibility.as_str() {
@@ -246,21 +249,9 @@ fn main() -> Result<()> {
                 println!("qr_payload:  {}", core.begin_pairing_qr()?);
             }
             receive_loop(&core, &rx, &out, once)?;
-            return Ok(());
         }
         Cmd::Send { addr, files, staging, expect_key, qr } => {
-            if files.is_empty() {
-                bail!("no files to send");
-            }
-            for f in &files {
-                if !f.exists() {
-                    bail!("no such file: {}", f.display());
-                }
-            }
-            let staging = staging
-                .unwrap_or_else(|| std::env::temp_dir().join("wooosh-cli-send-staging"));
-            let (core, rx) =
-                start_core(&state_dir, &cli.name, staging, None, Visibility::Everyone, &relays)?;
+            let (core, rx) = start_sender(&state_dir, &cli.name, staging, &files, &relays)?;
 
             let peer_id = if let Some(payload) = qr {
                 let pid = core.pair_with_qr(payload)?;
@@ -272,12 +263,7 @@ fn main() -> Result<()> {
             };
             println!("connected to {peer_id}");
 
-            let tid = core.send(
-                peer_id,
-                files.iter().map(|f| f.to_string_lossy().to_string()).collect(),
-            )?;
-            println!("transfer {tid} offered");
-            return send_loop(&core, &rx);
+            send_loop(&core, &rx, peer_id, &files)?;
         }
     }
     Ok(())
@@ -336,7 +322,14 @@ fn receive_loop(
     }
 }
 
-fn send_loop(core: &Arc<WoooshCore>, rx: &mpsc::Receiver<CoreEvent>) -> Result<()> {
+fn send_loop(
+    core: &Arc<WoooshCore>,
+    rx: &mpsc::Receiver<CoreEvent>,
+    peer_id: String,
+    files: &[PathBuf],
+) -> Result<()> {
+    let tid = core.send(peer_id, files.iter().map(|f| f.to_string_lossy().to_string()).collect())?;
+    println!("transfer {tid} offered");
     loop {
         match rx.recv_timeout(Duration::from_secs(300)) {
             Ok(CoreEvent::Progress { bytes_done, total_bytes, rate_bps, .. }) => {
@@ -376,18 +369,4 @@ fn send_loop(core: &Arc<WoooshCore>, rx: &mpsc::Receiver<CoreEvent>) -> Result<(
 
 fn dirs_fallback() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex(s: &str) -> Result<Vec<u8>> {
-    if s.len() % 2 != 0 {
-        bail!("odd hex length");
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).context("bad hex"))
-        .collect()
 }

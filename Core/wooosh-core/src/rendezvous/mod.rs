@@ -8,7 +8,7 @@ pub mod session;
 pub mod stun;
 
 pub use admission::Admission;
-pub use room::{Role, RoomConn, Tier};
+pub use room::{Role, RoomConn};
 pub use session::{establish, NetSession, Options, QuicRole, DEFAULT_STUN};
 
 /// Baked in at build time (`WOOOSH_RENDEZVOUS_URL`) so a release build points

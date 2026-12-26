@@ -170,7 +170,7 @@ for primitives.
    `Visibility` and `CoreError` each serialise as their fields in declaration order.
    Transcribing that order from memory produces code that compiles, runs, and reads a
    peer's public key from the wrong offset. This has to come from a generator or from
-   reading `Core/bindings/kotlin/uniffi/wooosh_core/wooosh_core.kt` line by line.
+   reading `Android/app/src/main/java/uniffi/wooosh_core/wooosh_core.kt` line by line.
 2. **Callback VTables.** `KeyStore` and `CoreEventListener` are foreign-implemented traits.
    Rust calls back through a table of function pointers registered by
    `uniffi_wooosh_core_fn_init_callback_vtable_*`, plus a handle map keeping the managed

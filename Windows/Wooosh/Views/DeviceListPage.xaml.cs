@@ -21,7 +21,6 @@ public sealed partial class DeviceListPage : Page, INotifyPropertyChanged
 
     public MainViewModel? ViewModel => App.ViewModel;
 
-    /// <summary>Rows are never removed once seen, so this flips exactly once per session.</summary>
     public Visibility EmptyStateVisibility =>
         ViewModel is null || ViewModel.Peers.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 

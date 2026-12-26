@@ -20,6 +20,8 @@ enum PairingPhase: Equatable {
     /// `nil` name: the copy must stand alone, never splice a noun into a translation.
     case connecting(peerName: String?)
     case success(PeerRef)
+    /// A ticket was accepted: nothing was paired, and the files follow on their own.
+    case redeemed
     case failed(String)
 
     var isConnecting: Bool {
@@ -60,7 +62,6 @@ final class AppModel {
     /// Identity comes from the core, the single source (PROTOCOL.md §2).
     private(set) var deviceIDString: String = L.t("settings_starting")
     private(set) var fingerprintPhrase: String = ""
-    private(set) var listenAddress: String = ""
     private(set) var startupError: String?
 
     var activeSAS: SASRequest?
@@ -68,12 +69,8 @@ final class AppModel {
     var pairingPhase: PairingPhase = .idle
     var keyChangeWarning: KeyChangeWarning?
 
-    /// Read once via `takeRedeemedPeerID()`.
-    private(set) var redeemedPeerID: String?
-
-    /// Session-scoped and never on disk: the internet path never pairs (§9.4).
     @ObservationIgnored
-    private var ticketPeers: Set<String> = []
+    private var consentedTickets: [String: String] = [:]
 
     private(set) var ticketRedeemedPeerID: String?
 
@@ -84,9 +81,24 @@ final class AppModel {
     @ObservationIgnored
     private var internetOutbox: [URL] = []
 
-    /// Only the ticket path opens a send sheet on success.
     @ObservationIgnored
-    private var pairingIsTicket = false
+    private var activeSendTicketID: String?
+
+    @ObservationIgnored
+    private var sendTicketGeneration = 0
+
+    /// Folder of copies behind each outgoing transfer, deleted when it ends.
+    @ObservationIgnored
+    private var sentCopies: [TransferID: URL] = [:]
+
+    @ObservationIgnored
+    private var sentCopyExpiryTasks: [TransferID: Task<Void, Never>] = [:]
+
+    @ObservationIgnored
+    private var activeRedeemTicketID: String?
+
+    @ObservationIgnored
+    private var activeRedeemPeerID: String?
 
     var lastSendError: String?
 
@@ -109,6 +121,9 @@ final class AppModel {
 
     /// ~30 s hole punching plus a 20 s PAIR_ACCEPT wait exceeds the LAN budget.
     static let ticketTimeout: Duration = .seconds(75)
+
+    /// Kept so a resumable send can retry, then cleaned up if it never does.
+    static let resumableCopyRetention: Duration = .seconds(3600)
     @ObservationIgnored
     private let logger = Logger(subsystem: "com.tsubuzaki.Wooosh", category: "app")
 
@@ -180,6 +195,7 @@ final class AppModel {
 
     func start() async {
         guard discovery == nil else { return }
+        deleteLeftoverCopies()
         await startCore()
         #if DEBUG
         if let stage = ScreenshotStage.current {
@@ -204,6 +220,8 @@ final class AppModel {
     func shutdown() {
         eventPumpTask?.cancel()
         eventPumpTask = nil
+        sentCopyExpiryTasks.values.forEach { $0.cancel() }
+        sentCopyExpiryTasks.removeAll()
         discovery?.stopAdvertising()
         discovery?.stopBrowsing()
         core.stop()
@@ -216,8 +234,7 @@ final class AppModel {
                 deviceType: .current,
                 visibility: visibility,
                 stagingDirectory: Self.stagingDirectory,
-                trustStoreURL: Self.trustStoreURL,
-                listenAddress: nil
+                trustStoreURL: Self.trustStoreURL
             ))
             startupError = nil
         } catch {
@@ -226,7 +243,6 @@ final class AppModel {
         }
         deviceIDString = core.deviceID ?? L.t("settings_starting")
         fingerprintPhrase = core.fingerprintPhrase ?? ""
-        listenAddress = core.listenAddress ?? ""
         transfers.attach(core: core)
         trustStore.attach(core: core)
         // Before anything mints a code; it contacts nothing by itself.
@@ -247,9 +263,8 @@ final class AppModel {
         }
     }
 
-    func isRelayed(peerID: String?) -> Bool {
-        guard let peerID else { return false }
-        return registry.peer(forCorePeerID: peerID)?.isRelayed ?? false
+    func isRelayed(peerID: String) -> Bool {
+        registry.peer(forCorePeerID: peerID)?.isRelayed ?? false
     }
 
     private func handle(event: CoreEvent) {
@@ -258,6 +273,7 @@ final class AppModel {
             registry.connected(peerID: peer.id, displayName: peer.displayName,
                                deviceType: peer.deviceType, trusted: trusted)
         case .peerDisconnected(let peerID):
+            consentedTickets = consentedTickets.filter { $0.value != peerID }
             registry.disconnected(peerID: peerID)
         case .peerRoute(let peerID, let relayed):
             registry.setRelayed(relayed, peerID: peerID)
@@ -268,37 +284,56 @@ final class AppModel {
             if pairingPhase.isConnecting { pairingPhase = .idle }
             activeSAS = SASRequest(peer: peer, sixDigits: sixDigits, startedAt: .now)
         case .pairingResult(let peer, let success, let message):
+            let isActiveSAS = activeSAS?.peer.id == peer.id
+            if !success, !isActiveSAS, let expected = activeRedeemPeerID,
+               !peer.id.isEmpty, expected != peer.id {
+                return
+            }
+            if isActiveSAS {
+                activeSAS = nil
+                sasConfirming = false
+                if !success, activeRedeemTicketID != nil { return }
+            }
             pairingTimeoutTask?.cancel()
             pairingTimeoutTask = nil
             if success {
-                if pairingIsTicket { redeemedPeerID = peer.id }
-                pairingIsTicket = false
+                activeRedeemTicketID = nil
+                activeRedeemPeerID = nil
                 // Runs even for an abandoned attempt: the pin is real either way.
                 trustStore.refresh()
                 registry.connected(peerID: peer.id, displayName: peer.displayName,
                                    deviceType: peer.deviceType, trusted: true)
                 pairingPhase = .success(peer)
             } else if pairingPhase != .idle {
+                activeRedeemTicketID = nil
+                activeRedeemPeerID = nil
                 pairingPhase = .failed(message ?? L.t("error_pairing_failed"))
             }
-            if activeSAS?.peer.id == peer.id {
-                activeSAS = nil
-                sasConfirming = false
-            }
-        case .ticketRedeemed(let peer):
+        case .ticketRedeemed(let peer, let ticketID, let published):
             // Not a pairing: session-only, and it dies with the connection.
-            ticketPeers.insert(peer.id)
             // `viaTicket`: an old pin would otherwise badge a row the ticket admitted.
             registry.connected(peerID: peer.id, displayName: peer.displayName,
                                deviceType: peer.deviceType, trusted: false,
                                viaTicket: true)
-            ticketRedeemedPeerID = peer.id
+            if !published {
+                guard activeRedeemTicketID == ticketID else { return }
+                activeRedeemTicketID = nil
+                activeRedeemPeerID = nil
+                pairingTimeoutTask?.cancel()
+                pairingTimeoutTask = nil
+                consentedTickets[ticketID] = peer.id
+                pairingPhase = .redeemed
+            } else if activeSendTicketID == ticketID, !internetOutbox.isEmpty {
+                activeSendTicketID = nil
+                ticketRedeemedPeerID = peer.id
+            }
 
-        case .incomingOffer(let tid, let from, let trusted, let manifest) where ticketPeers.contains(from.id):
-            // Scanning the code *was* the consent: forwarded consented, not trusted.
+        case .incomingOffer(let tid, let from, let trusted, let manifest, let ticketID):
+            let consented = ticketID.flatMap { consentedTickets.removeValue(forKey: $0) } != nil
             transfers.handle(event: .incomingOffer(transferID: tid, from: from,
-                                                   trusted: true, manifest: manifest))
-            _ = trusted
+                                                   trusted: trusted || consented,
+                                                   manifest: manifest,
+                                                   ticketID: ticketID))
 
         case .keyChanged(let peer, let expected, let presented):
             trustStore.markKeyChanged(deviceID: peer.id)
@@ -308,16 +343,23 @@ final class AppModel {
                 presentedFingerprint: presented.flatMap { core.fingerprintPhrase(forPublicKey: $0) }
             )
         case .transferStarted(let tid, let peerID, _, _):
+            sentCopyExpiryTasks.removeValue(forKey: tid)?.cancel()
             // `transferDone` does not name its peer; ticket rows need to know.
             transferPeerIDs[tid] = peerID
             transfers.handle(event: event)
 
         case .transferDone(let tid, _):
             endTicketSession(transferID: tid)
+            deleteCopies(of: tid)
             transfers.handle(event: event)
 
-        case .transferError(let tid, _, _):
+        case .transferError(let tid, _, let resumable):
             endTicketSession(transferID: tid)
+            if resumable {
+                scheduleCopyExpiry(of: tid)
+            } else {
+                deleteCopies(of: tid)
+            }
             transfers.handle(event: event)
 
         default:
@@ -359,30 +401,42 @@ final class AppModel {
     }
 
     func redeemTicket(_ ticket: String) {
-        let name = core.peerHint(forTicket: ticket)?.displayName
-        beginPairingAttempt(peerName: name, timeout: Self.ticketTimeout)
-        pairingIsTicket = true
+        let hint = core.ticketHint(for: ticket)
+        beginPairingAttempt(peerName: hint?.peer.displayName, timeout: Self.ticketTimeout)
+        activeRedeemTicketID = hint?.ticketID
+        activeRedeemPeerID = hint?.peer.id
         core.redeemTicket(ticket)
-    }
-
-    /// Reading clears: one redemption opens exactly one send sheet.
-    func takeRedeemedPeerID() -> String? {
-        defer { redeemedPeerID = nil }
-        return redeemedPeerID
     }
 
     /// Throws: silence would not distinguish a slow server from a broken one.
     func beginInternetTicket() async throws -> String {
-        try await core.beginInternetTicket()
+        sendTicketGeneration += 1
+        let generation = sendTicketGeneration
+        activeSendTicketID = nil
+        ticketRedeemedPeerID = nil
+        let ticket = try await core.beginInternetTicket()
+        guard generation == sendTicketGeneration else {
+            core.endInternetTicket()
+            return ticket
+        }
+        activeSendTicketID = core.ticketHint(for: ticket)?.ticketID
+        return ticket
     }
 
     func endInternetTicket() {
+        sendTicketGeneration += 1
+        activeSendTicketID = nil
         core.endInternetTicket()
+        deleteFolder(of: internetOutbox)
         internetOutbox = []
         ticketRedeemedPeerID = nil
     }
 
     func stageInternetSend(urls: [URL]) -> Bool {
+        sendTicketGeneration += 1
+        activeSendTicketID = nil
+        ticketRedeemedPeerID = nil
+        deleteFolder(of: internetOutbox)
         internetOutbox = stageOutgoing(urls: urls, securityScoped: true)
         return !internetOutbox.isEmpty
     }
@@ -393,13 +447,16 @@ final class AppModel {
         guard !internetOutbox.isEmpty else { return nil }
         let urls = internetOutbox
         internetOutbox = []
+        activeSendTicketID = nil
         ticketRedeemedPeerID = nil
         let peer = PeerRef(id: peerID,
                            displayName: registry.peer(forDeviceID: peerID)?.displayName
                                ?? L.t("peer_unnamed"),
                            deviceType: nil, fingerprint: "")
         // `paired: false` is the truth: accept-once, with nothing pinned.
-        return transfers.send(peer: peer, paired: false, urls: urls)
+        let transfer = transfers.send(peer: peer, paired: false, urls: urls)
+        trackCopies(urls, of: transfer)
+        return transfer
     }
 
     func requestSASPairing(with peer: Peer) {
@@ -419,7 +476,8 @@ final class AppModel {
     }
 
     private func beginPairingAttempt(peerName: String?, timeout: Duration = AppModel.pairingTimeout) {
-        pairingIsTicket = false
+        activeRedeemTicketID = nil
+        activeRedeemPeerID = nil
         pairingGeneration += 1
         let generation = pairingGeneration
         pairingPhase = .connecting(peerName: peerName)
@@ -435,7 +493,8 @@ final class AppModel {
 
     /// The core's pairing call cannot be interrupted, so the attempt is disowned.
     func cancelPairing() {
-        pairingIsTicket = false
+        activeRedeemTicketID = nil
+        activeRedeemPeerID = nil
         pairingGeneration += 1
         pairingTimeoutTask?.cancel()
         pairingTimeoutTask = nil
@@ -445,6 +504,8 @@ final class AppModel {
     }
 
     func failPairing(_ message: String) {
+        activeRedeemTicketID = nil
+        activeRedeemPeerID = nil
         pairingTimeoutTask?.cancel()
         pairingTimeoutTask = nil
         pairingPhase = .failed(message)
@@ -552,7 +613,7 @@ final class AppModel {
             lastSendError = L.t("error_files_unreadable")
             return nil
         }
-        return await send(to: peer, urls: staged)
+        return await sendStaged(to: peer, urls: staged)
     }
 
     #if os(iOS)
@@ -564,30 +625,73 @@ final class AppModel {
             lastSendError = L.t("error_files_unprepared")
             return nil
         }
-        return await send(to: peer, urls: staged)
+        return await sendStaged(to: peer, urls: staged)
     }
     #endif
 
     func sendPendingBatch(to peer: Peer) async -> Transfer? {
         guard let batch = pendingShareBatch else { return nil }
-        pendingShareBatch = nil
-        return await send(to: peer, urls: batch.urls)
+        // Kept until it is really sent, so another device can be tried.
+        guard let transfer = await send(to: peer, urls: batch.urls) else { return nil }
+        if pendingShareBatch == batch { pendingShareBatch = nil }
+        return transfer
+    }
+
+    private func sendStaged(to peer: Peer, urls: [URL]) async -> Transfer? {
+        let transfer = await send(to: peer, urls: urls)
+        if transfer == nil { deleteFolder(of: urls) }
+        return transfer
     }
 
     private func send(to peer: Peer, urls: [URL]) async -> Transfer? {
         do {
             let peerID = try await ensureConnection(to: peer)
+            guard !Task.isCancelled else { return nil }
             lastSendError = nil
-            return transfers.send(
+            let transfer = transfers.send(
                 peer: peerRef(for: peer, peerID: peerID),
                 paired: isPaired(peer),
                 urls: urls
             )
+            trackCopies(urls, of: transfer)
+            return transfer
         } catch {
             lastSendError = coreErrorMessage(error)
             logger.error("send to \(peer.displayName) failed: \(self.lastSendError ?? "")")
             return nil
         }
+    }
+
+    private func trackCopies(_ urls: [URL], of transfer: Transfer?) {
+        guard let transfer, let folder = urls.first?.deletingLastPathComponent() else { return }
+        sentCopies[transfer.id] = folder
+    }
+
+    private func deleteFolder(of urls: [URL]) {
+        guard let folder = urls.first?.deletingLastPathComponent() else { return }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private func scheduleCopyExpiry(of transferID: TransferID) {
+        guard sentCopies[transferID] != nil else { return }
+        sentCopyExpiryTasks.removeValue(forKey: transferID)?.cancel()
+        sentCopyExpiryTasks[transferID] = Task { [weak self] in
+            try? await Task.sleep(for: Self.resumableCopyRetention)
+            guard !Task.isCancelled, let self else { return }
+            self.deleteCopies(of: transferID)
+        }
+    }
+
+    private func deleteCopies(of transferID: TransferID) {
+        sentCopyExpiryTasks.removeValue(forKey: transferID)?.cancel()
+        guard let folder = sentCopies.removeValue(forKey: transferID) else { return }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    /// Copies whose transfer never ended because Send quit first.
+    private func deleteLeftoverCopies() {
+        try? FileManager.default.removeItem(at: Self.outgoingDirectory)
+        AppGroup.removeBatches(olderThan: .now.addingTimeInterval(-3600), except: pendingShareBatch?.id)
     }
 
     /// One directory per batch applies the receiver's " (2)" policy at the source.
@@ -597,7 +701,7 @@ final class AppModel {
         return urls.compactMap { url in
             let accessing = securityScoped && url.startAccessingSecurityScopedResource()
             defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-            let destination = StorageRouter.uniqueDestination(for: url.lastPathComponent, in: dir)
+            let destination = AppGroup.uniqueDestination(for: url.lastPathComponent, in: dir)
             do {
                 try FileManager.default.copyItem(at: url, to: destination)
                 return destination
@@ -640,7 +744,6 @@ final class AppModel {
             logger.error("No core listen port yet; not advertising")
             return
         }
-        listenAddress = core.listenAddress ?? ""
         discovery?.startAdvertising(
             displayName: displayName,
             deviceKind: .current,

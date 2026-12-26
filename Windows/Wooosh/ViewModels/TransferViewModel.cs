@@ -6,6 +6,7 @@ namespace Wooosh.ViewModels;
 public sealed partial class TransferViewModel : ObservableObject
 {
     private readonly Dictionary<FileId, string> _names;
+    private readonly Dictionary<FileId, long> _bytesByFile = [];
     private readonly long _totalBytes;
 
     private long _bytesTransferred;
@@ -23,7 +24,6 @@ public sealed partial class TransferViewModel : ObservableObject
         Id = id;
         Peer = peer;
         Direction = direction;
-        FileCount = manifest.Count;
         _names = manifest.ToDictionary(file => file.Id, file => file.Name);
         _totalBytes = manifest.Sum(file => file.Size);
         _statusLine = Strings.Get("TransferPreparing");
@@ -34,8 +34,6 @@ public sealed partial class TransferViewModel : ObservableObject
     public PeerRef Peer { get; }
 
     public TransferDirection Direction { get; }
-
-    public int FileCount { get; }
 
     /// <summary>One format string, never concatenated fragments (COPY_STYLE.md §5).</summary>
     public string Header => Direction == TransferDirection.Send
@@ -61,7 +59,9 @@ public sealed partial class TransferViewModel : ObservableObject
 
     public void ApplyProgress(CoreEvent.Progress progress)
     {
-        _bytesTransferred = progress.Bytes;
+        // The core reports each file on its own.
+        _bytesByFile[progress.FileId] = progress.Bytes;
+        _bytesTransferred = _bytesByFile.Values.Sum();
         _rate = progress.Rate;
         _etaSeconds = progress.EtaSeconds;
 
@@ -113,11 +113,8 @@ public sealed partial class TransferViewModel : ObservableObject
             : Strings.Get("ErrorTransferFailed");
     }
 
-    public void ApplyStored(FileId fileId, string finalPath)
+    public void ApplyStored()
     {
-        _ = finalPath;
-        _ = fileId;
-
         // Paths are not user-facing copy, so the label is the folder name (DESIGN.md §6).
         StatusLine = Strings.Format(
             "TransferSavedTo",
@@ -125,9 +122,8 @@ public sealed partial class TransferViewModel : ObservableObject
             Strings.Get("StorageLocationDownloads"));
     }
 
-    public void ApplyStoreFailure(FileId fileId)
+    public void ApplyStoreFailure()
     {
-        _ = fileId;
         StatusLine = Strings.Get("ErrorSaveFailed");
     }
 

@@ -30,7 +30,7 @@ pub struct TrustStore {
     entries: Mutex<HashMap<String, TrustEntry>>,
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -162,10 +162,6 @@ impl TrustStore {
             self.save_locked(&entries)?;
         }
         Ok(removed)
-    }
-
-    pub fn list(&self) -> Vec<(String, TrustEntry)> {
-        self.entries.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
     /// Ordered by `paired_at` then device id so the shell's list is stable.

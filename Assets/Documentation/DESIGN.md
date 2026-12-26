@@ -222,7 +222,7 @@ Platform notes:
 
 | Platform | Photos & videos | Everything else |
 |---|---|---|
-| iOS | `PHAssetCreationRequest` into the Photos library (permission: add-only `PHPhotoLibrary` access) | App `Documents/` with `UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace` → shows up in Files under *On My iPhone → Send* |
+| iOS | `PHAssetCreationRequest` into the Photos library (permission: add-only `PHPhotoLibrary` access); Files if Photos access is denied or the item is refused | App `Documents/` with `UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace` → shows up in Files under *On My iPhone → Send* |
 | Android | `MediaStore.Downloads` (API 29+; `IS_PENDING=1` during move, then publish) | Same — everything goes to `Downloads/` per requirement |
 | macOS | `~/Downloads` (user-selected-file access via one-time folder grant if sandboxed) | `~/Downloads` |
 | Windows | `KnownFolders.DownloadsFolder` | Same |

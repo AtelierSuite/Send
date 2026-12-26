@@ -81,9 +81,8 @@ impl Node {
             let ks: Arc<dyn KeyStore> = FileKeyStore::new(ks_path.clone());
             match core.start(cfg.clone(), ks, Arc::new(Listener(tx))) {
                 Ok(()) => return Node { core, rx, dir },
-                Err(e) if Instant::now() < deadline => {
+                Err(_) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(100));
-                    let _ = e;
                 }
                 Err(e) => panic!("node {name} failed to start on {listen}: {e}"),
             }
@@ -1134,6 +1133,45 @@ fn untrusted_channel_restrictions() {
     assert!(!s.core.peer_connected(&pid2));
 }
 
+#[test]
+fn pairing_reply_without_a_request_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = Node::start_offline_internet(tmp.path(), "waiting", Visibility::Everyone);
+    let b = Node::start_offline_internet(tmp.path(), "replying", Visibility::Everyone);
+    let b_id = b.core.device_id().unwrap();
+    let expect_refusal = |node: &Node, peer_id: &str| {
+        wait_for(&node.rx, Duration::from_secs(10), "disconnect", |e| match e {
+            CoreEvent::PeerDisconnected { peer_id: p } if p == peer_id => Some(()),
+            CoreEvent::PairingResult { success: true, .. } => panic!("paired without a request"),
+            _ => None,
+        });
+        assert!(a.core.trusted_peers().unwrap().is_empty());
+    };
+
+    let a_id = b.core.connect_peer(a.addr(), None).unwrap();
+    b.core.debug_send_control(&a_id, Msg::PairAccept).unwrap();
+    expect_refusal(&a, &b_id);
+
+    // Showing a code does not stand in for a request this device sent.
+    a.core.begin_pairing_qr().unwrap();
+    b.core.connect_peer(a.addr(), None).unwrap();
+    b.core.debug_send_control(&a_id, Msg::PairAccept).unwrap();
+    expect_refusal(&a, &b_id);
+
+    // A one-time code never becomes a pairing, even with a second connection open.
+    let ticket = b.core.begin_internet_ticket().unwrap();
+    a.core.redeem_ticket(ticket).unwrap();
+    b.drain();
+    a.drain();
+    b.core.connect_peer(a.addr(), None).unwrap();
+    b.core.debug_send_control(&a_id, Msg::PairAccept).unwrap();
+    expect_refusal(&a, &b_id);
+
+    let qr = b.core.begin_pairing_qr().unwrap();
+    a.core.pair_with_qr(qr).unwrap();
+    assert_eq!(a.core.trusted_peers().unwrap().len(), 1);
+}
+
 /// SAS pairing never hands the shell a public key, so §4.5 pinning has to work
 /// with the core re-deriving the pin from its own trust store.
 #[test]
@@ -1335,10 +1373,6 @@ fn internet_ticket_transfer_end_to_end() {
     assert_eq!(
         wooosh_core::device_id_for(r.core.public_key().unwrap()).unwrap(),
         peer_id
-    );
-    assert_eq!(
-        wooosh_core::fingerprint_phrase_for(r.core.public_key().unwrap()).unwrap(),
-        fingerprint_phrase_for(r.core.public_key().unwrap()).unwrap()
     );
 
     // Redeeming authorises one session and pairs nothing (PROTOCOL.md §9.8).
@@ -1699,6 +1733,79 @@ fn internet_sas_codes_agree() {
     });
     assert_eq!(a, b, "SAS must agree across an internet session");
     assert_eq!(a.len(), 6);
+}
+
+#[test]
+fn internet_ticket_direction_and_offer_consent_are_bound() {
+    let tmp = tempfile::tempdir().unwrap();
+    let publisher = Node::start_offline_internet(tmp.path(), "pub", Visibility::Everyone);
+    let redeemer = Node::start_offline_internet(tmp.path(), "red", Visibility::Everyone);
+
+    let ticket = publisher.core.begin_internet_ticket().unwrap();
+    let expected_id = wooosh_core::parse_internet_ticket(ticket.clone()).unwrap().ticket_id;
+    let pub_id = redeemer.core.redeem_ticket(ticket).unwrap();
+    let expected_pub_id = publisher.core.device_id().unwrap();
+    assert_eq!(pub_id, expected_pub_id);
+
+    let (pub_ev_peer, pub_ev_id, pub_ev_flag) =
+        wait_for(&publisher.rx, Duration::from_secs(20), "publisher TicketRedeemed", |e| match e {
+            CoreEvent::TicketRedeemed { peer_id, ticket_id, published, .. } => {
+                Some((peer_id.clone(), ticket_id.clone(), *published))
+            }
+            _ => None,
+        });
+    assert_eq!(pub_ev_peer, redeemer.core.device_id().unwrap());
+    assert_eq!(pub_ev_id, expected_id);
+    assert!(pub_ev_flag);
+
+    let (red_ev_peer, red_ev_id, red_ev_flag) =
+        wait_for(&redeemer.rx, Duration::from_secs(20), "redeemer TicketRedeemed", |e| match e {
+            CoreEvent::TicketRedeemed { peer_id, ticket_id, published, .. } => {
+                Some((peer_id.clone(), ticket_id.clone(), *published))
+            }
+            _ => None,
+        });
+    assert_eq!(red_ev_peer, pub_id);
+    assert_eq!(red_ev_id, expected_id);
+    assert!(!red_ev_flag);
+
+    let file = tmp.path().join("sample.bin");
+    write_random_file(&file, 64 * 1024, 0x11);
+    let paths = vec![file.to_string_lossy().to_string()];
+
+    publisher.core.send(pub_ev_peer.clone(), paths.clone()).unwrap();
+    let (rtid, offer_ticket_id) =
+        wait_for(&redeemer.rx, Duration::from_secs(20), "redeemer IncomingOffer", |e| match e {
+            CoreEvent::IncomingOffer { transfer_id, ticket_id, .. } => {
+                Some((transfer_id.clone(), ticket_id.clone()))
+            }
+            _ => None,
+        });
+    assert_eq!(offer_ticket_id.as_deref(), Some(expected_id.as_str()));
+    redeemer.core.respond_to_offer(rtid, vec![]).unwrap();
+
+    redeemer.core.send(pub_id.clone(), paths.clone()).unwrap();
+    let (ptid, pub_offer_ticket_id) =
+        wait_for(&publisher.rx, Duration::from_secs(20), "publisher IncomingOffer", |e| match e {
+            CoreEvent::IncomingOffer { transfer_id, ticket_id, .. } => {
+                Some((transfer_id.clone(), ticket_id.clone()))
+            }
+            _ => None,
+        });
+    assert_eq!(pub_offer_ticket_id, None);
+    publisher.core.respond_to_offer(ptid, vec![]).unwrap();
+
+    let lan_peer = publisher.core.connect_peer(redeemer.addr(), None).unwrap();
+    publisher.core.send(lan_peer, paths).unwrap();
+    let (ltid, lan_offer_ticket_id) =
+        wait_for(&redeemer.rx, Duration::from_secs(20), "LAN IncomingOffer", |e| match e {
+            CoreEvent::IncomingOffer { transfer_id, ticket_id, .. } => {
+                Some((transfer_id.clone(), ticket_id.clone()))
+            }
+            _ => None,
+        });
+    assert_eq!(lan_offer_ticket_id, None);
+    redeemer.core.respond_to_offer(ltid, vec![]).unwrap();
 }
 
 /// The real Worker, end to end. Start it with `npm run dev` (`cf dev --mode dev`) in `Worker/`, then:

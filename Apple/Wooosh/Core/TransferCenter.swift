@@ -20,18 +20,6 @@ final class Transfer: Identifiable {
         case done(TransferSummary)
         case failed(message: String, resumable: Bool)
         case cancelled
-
-        static func == (lhs: State, rhs: State) -> Bool {
-            switch (lhs, rhs) {
-            case (.awaitingConsent, .awaitingConsent), (.connecting, .connecting),
-                 (.transferring, .transferring), (.done, .done), (.cancelled, .cancelled):
-                true
-            case (.failed(let m1, let r1), .failed(let m2, let r2)):
-                m1 == m2 && r1 == r2
-            default:
-                false
-            }
-        }
     }
 
     struct File: Identifiable {
@@ -145,13 +133,11 @@ final class TransferCenter {
         return transfer
     }
 
-    func accept(offer: Transfer, fileIDs: [UInt32]? = nil) {
-        let accepted = fileIDs ?? offer.files.map(\.id)
-        offer.files.removeAll { !accepted.contains($0.id) }
+    func accept(offer: Transfer) {
         offer.state = .transferring
         pendingOffer = nil
         transfers.append(offer)
-        core?.respondToOffer(transferID: offer.id, acceptedFileIDs: accepted)
+        core?.respondToOffer(transferID: offer.id, acceptedFileIDs: offer.files.map(\.id))
         requestNotificationAuthorization()
         updateKeepAwake()
     }
@@ -183,7 +169,7 @@ final class TransferCenter {
             // Owned by AppModel; listed so a new event cannot be swallowed here.
             break
 
-        case .incomingOffer(let tid, let from, let trusted, let manifest):
+        case .incomingOffer(let tid, let from, let trusted, let manifest, _):
             handleIncomingOffer(tid: tid, from: from, trusted: trusted, manifest: manifest)
         case .transferStarted(let tid, _, _, let manifest):
             handleTransferStarted(tid: tid, manifest: manifest)
@@ -202,7 +188,10 @@ final class TransferCenter {
             updateKeepAwake()
             maybeNotifyReceived(transfer)
         case .transferError(let tid, let message, let resumable):
-            guard let transfer = transfer(for: tid) else { return }
+            let pending = pendingOffer?.id == tid ? pendingOffer : nil
+            guard let transfer = transfer(for: tid) ?? pending else { return }
+            // Withdrawn before an answer: its sheet stays up to say why.
+            if pending != nil { pendingOffer = nil }
             // The core's wording is an internal token; map it to real copy.
             transfer.state = .failed(message: transferErrorMessage(message), resumable: resumable)
             updateKeepAwake()
@@ -322,8 +311,7 @@ final class TransferCenter {
         KeepAwake.setActive(transfers.contains { $0.isActive })
         #if os(iOS)
         guard let snapshot = receiveSnapshot() else {
-            // `success` reports only that the session ended in an orderly way.
-            backgroundTask.finish(nil, success: true)
+            backgroundTask.finish()
             return
         }
         backgroundTask.begin(snapshot) { [weak self] in

@@ -62,6 +62,7 @@ data class TransferUi(
     val etaSeconds: Long = -1,
     val status: TransferStatus = TransferStatus.RUNNING,
     val message: String? = null,
+    val resumable: Boolean = false,
     /** Reported by the core on TransferDone; 0 while running. */
     val durationMs: Long = 0,
 ) {
@@ -122,14 +123,34 @@ class TransferManager(
 
     private val requestedPeerNames = ConcurrentHashMap<TransferId, String>()
 
-    /** Never written to disk: the internet path does not pair (PROTOCOL.md §9.4). */
-    private val ticketPeers = ConcurrentHashMap.newKeySet<String>()
+    private val dismissedTransfers = ConcurrentHashMap.newKeySet<TransferId>()
+
+    private val expectedTicketOffers = ConcurrentHashMap.newKeySet<String>()
+    private val redeemedTicketPeers = ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var activeSendTicketId: String? = null
 
     private val _ticketRedeemedPeerId = MutableStateFlow<String?>(null)
     val ticketRedeemedPeerId: StateFlow<String?> = _ticketRedeemedPeerId.asStateFlow()
 
+    fun expectTicketOffer(ticketId: String) {
+        expectedTicketOffers.add(ticketId)
+    }
+
+    fun clearExpectedTicketOffer(ticketId: String) {
+        expectedTicketOffers.remove(ticketId)
+        redeemedTicketPeers.remove(ticketId)
+    }
+
+    fun expectTicketRedemption(ticketId: String) {
+        activeSendTicketId = ticketId
+        _ticketRedeemedPeerId.value = null
+    }
+
     /** A ticket is single-use; left set, the next send tab visit fires against a dead code. */
     fun clearTicketRedeemedPeer() {
+        activeSendTicketId = null
         _ticketRedeemedPeerId.value = null
     }
 
@@ -147,13 +168,19 @@ class TransferManager(
         }
     }
 
-    /** Dials a discovered row and attaches the DeviceID it proves to that row. */
-    suspend fun connect(peer: Peer): String = withContext(Dispatchers.IO) {
+    /**
+     * Dials a discovered row and attaches the DeviceID it proves to that row. With [onlyTo],
+     * any device other than that paired one is refused.
+     */
+    suspend fun connect(peer: Peer, onlyTo: String? = null): String = withContext(Dispatchers.IO) {
         val addr = peer.address
         // An internet row (PROTOCOL.md §9) never has an mDNS address, only a DeviceID.
         peer.peerId?.takeIf { addr == null }?.let { return@withContext it }
         // Always pin: the core's address fallback misses a peer that moved.
-        val pinnedKey = trustStore.pinnedKeyFor(peer.peerId)
+        val pinnedKey = trustStore.pinnedKeyFor(onlyTo ?: peer.peerId)
+        if (onlyTo != null && pinnedKey == null) {
+            throw CoreException(context.getString(R.string.error_connect))
+        }
         Log.i(
             TAG,
             "connect ${peer.displayName} at $addr " +
@@ -164,20 +191,29 @@ class TransferManager(
         peerId
     }
 
-    fun sendToPeer(peer: Peer, uris: List<Uri>) {
+    fun sendToPeer(
+        peer: Peer,
+        uris: List<Uri>,
+        onlyTo: String? = null,
+        onNotSent: () -> Unit = {},
+    ) {
         if (peer.address == null && peer.peerId == null) {
             scope.launch {
                 _errors.emit(context.getString(R.string.error_still_resolving, peer.displayName))
             }
+            onNotSent()
             return
         }
         val pendingKey = newPendingKey()
         beginPending(pendingKey)
         scope.launch(Dispatchers.IO) {
             try {
-                val peerId = connect(peer)
+                val peerId = connect(peer, onlyTo)
                 persistReadGrants(uris)
-                val transferId = core.send(peerId, uris)
+                val (transferId, fileCount) = core.send(peerId, uris)
+                if (fileCount < uris.size) {
+                    _errors.emit(context.getString(R.string.error_files_skipped))
+                }
                 requestedPeerNames[transferId] = peer.displayName
                 // DECISION can take two minutes; the service must survive that wait.
                 beginPending(transferId)
@@ -188,11 +224,12 @@ class TransferManager(
                         transferId = transferId,
                         peerName = peer.displayName,
                         peerIsPaired = paired,
-                        fileCount = uris.size,
+                        fileCount = fileCount,
                     )
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "send to ${peer.displayName} (${peer.address}) failed", t)
+                onNotSent()
                 _errors.emit(sendErrorMessage(t))
             } finally {
                 endPending(pendingKey)
@@ -206,7 +243,10 @@ class TransferManager(
         scope.launch(Dispatchers.IO) {
             try {
                 persistReadGrants(uris)
-                val transferId = core.send(peerId, uris)
+                val (transferId, fileCount) = core.send(peerId, uris)
+                if (fileCount < uris.size) {
+                    _errors.emit(context.getString(R.string.error_files_skipped))
+                }
                 requestedPeerNames[transferId] = registry.peers.value
                     .firstOrNull { it.peerId == peerId }?.displayName
                     ?: context.getString(R.string.peer_unnamed)
@@ -217,7 +257,7 @@ class TransferManager(
                         peerName = requestedPeerNames[transferId].orEmpty(),
                         // The receiver consented by scanning, so no fingerprint is shown.
                         peerIsPaired = true,
-                        fileCount = uris.size,
+                        fileCount = fileCount,
                     )
                 }
             } catch (t: Throwable) {
@@ -282,15 +322,24 @@ class TransferManager(
     }
 
     fun dismiss(transferId: TransferId) {
+        val dismissed = _transfers.value.firstOrNull {
+            it.id == transferId && it.status != TransferStatus.RUNNING
+        } ?: return
         _transfers.update { list ->
             list.filterNot { it.id == transferId && it.status != TransferStatus.RUNNING }
+        }
+        if (dismissed.direction == TransferDirection.SEND &&
+            dismissed.status == TransferStatus.FAILED &&
+            dismissed.resumable
+        ) {
+            dismissedTransfers.add(transferId)
+            core.cancel(transferId)
         }
     }
 
     private fun onEvent(event: CoreEvent) {
         when (event) {
             is CoreEvent.TransferStarted -> {
-                endPending(event.transferId)
                 clearOutgoingOffer(event.transferId)
                 manifests[event.transferId] = event.manifest.associateBy { it.id }
                 peerIdByTransfer[event.transferId] = event.peer.id
@@ -312,12 +361,11 @@ class TransferManager(
                         files = event.manifest.map { FileState(it) },
                     )
                 }
+                endPending(event.transferId)
                 ensureServiceRunning()
             }
 
             is CoreEvent.TicketRedeemed -> {
-                // Lets the peer's offer skip a consent sheet already given by scanning.
-                ticketPeers.add(event.peer.id)
                 registry.onConnected(
                     peerId = event.peer.id,
                     displayName = event.peer.displayName,
@@ -325,17 +373,27 @@ class TransferManager(
                     // A pin may exist, but the ticket is what admitted this peer.
                     viaTicket = true,
                 )
-                _ticketRedeemedPeerId.value = event.peer.id
+                if (event.published) {
+                    if (activeSendTicketId == event.ticketId) {
+                        activeSendTicketId = null
+                        _ticketRedeemedPeerId.value = event.peer.id
+                    }
+                } else if (expectedTicketOffers.contains(event.ticketId)) {
+                    redeemedTicketPeers[event.ticketId] = event.peer.id
+                }
             }
 
-            is CoreEvent.IncomingOffer ->
+            is CoreEvent.IncomingOffer -> {
+                val invited = event.ticketId != null && expectedTicketOffers.remove(event.ticketId)
+                if (event.ticketId != null) redeemedTicketPeers.remove(event.ticketId)
                 // Pairing already is the consent (PROTOCOL.md §4), and prompting anyway
                 // trains the user to dismiss the unpaired sender's sheet too.
-                if (event.from.paired || event.from.id in ticketPeers) {
+                if (event.from.paired || invited) {
                     autoAccept(event)
                 } else {
                     _pendingOffer.value = event
                 }
+            }
 
             is CoreEvent.Progress -> updateTransfer(event.transferId) { transfer ->
                 transfer.copy(
@@ -370,13 +428,19 @@ class TransferManager(
             is CoreEvent.TransferError -> {
                 endPending(event.transferId)
                 clearOutgoingOffer(event.transferId)
+                _pendingOffer.update { offer -> offer?.takeIf { it.transferId != event.transferId } }
                 var known = false
                 updateTransfer(event.transferId) { transfer ->
                     known = true
-                    transfer.copy(status = TransferStatus.FAILED, message = event.message)
+                    transfer.copy(
+                        status = TransferStatus.FAILED,
+                        message = event.message,
+                        resumable = event.resumable,
+                    )
                 }
+                val wasDismissed = dismissedTransfers.remove(event.transferId)
                 // Failures before TransferStarted have no card to update.
-                if (!known) scope.launch {
+                if (!known && !wasDismissed) scope.launch {
                     _errors.emit(
                         transferErrorMessage(context, event.message)
                     )
@@ -391,7 +455,15 @@ class TransferManager(
                 deviceType = event.peer.deviceType,
             )
 
-            is CoreEvent.PeerDisconnected -> registry.onDisconnected(event.peerId)
+            is CoreEvent.PeerDisconnected -> {
+                redeemedTicketPeers.entries.removeIf { (ticketId, peerId) ->
+                    if (peerId == event.peerId) {
+                        expectedTicketOffers.remove(ticketId)
+                        true
+                    } else false
+                }
+                registry.onDisconnected(event.peerId)
+            }
 
             is CoreEvent.PeerRoute -> registry.onRoute(event.peerId, event.relayed)
 
@@ -494,12 +566,8 @@ class TransferManager(
         }
     }
 
-    private fun clearOutgoingOffer(transferId: TransferId): OutgoingOffer? {
-        val removed = _outgoingOffers.value.firstOrNull { it.transferId == transferId }
-        if (removed != null) {
-            _outgoingOffers.update { list -> list.filterNot { it.transferId == transferId } }
-        }
-        return removed
+    private fun clearOutgoingOffer(transferId: TransferId) {
+        _outgoingOffers.update { list -> list.filterNot { it.transferId == transferId } }
     }
 
     private fun updateTransfer(transferId: TransferId, block: (TransferUi) -> TransferUi) {

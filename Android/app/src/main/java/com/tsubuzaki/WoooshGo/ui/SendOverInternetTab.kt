@@ -4,19 +4,13 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Public
@@ -35,13 +29,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.tsubuzaki.WoooshGo.R
+import com.tsubuzaki.WoooshGo.core.CoreException
 import com.tsubuzaki.WoooshGo.pairing.QrCodes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -59,7 +51,8 @@ fun SendOverInternetTab(
     var ticket by remember { mutableStateOf<String?>(null) }
     var qr by remember { mutableStateOf<Bitmap?>(null) }
     var minting by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    val genericFailure = stringResource(R.string.error_ticket_failed)
     var sent by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
@@ -80,14 +73,15 @@ fun SendOverInternetTab(
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         onStageFiles(uris)
         minting = true
-        failed = false
+        failure = null
         scope.launch {
             runCatching { beginInternetTicket() }
                 .onSuccess { minted ->
                     qr = withContext(Dispatchers.Default) { QrCodes.encode(minted, 720) }
                     ticket = minted
                 }
-                .onFailure { failed = true }
+                // A CoreException is already localized and tells a quota from an outage.
+                .onFailure { failure = (it as? CoreException)?.message ?: genericFailure }
             minting = false
         }
     }
@@ -123,21 +117,7 @@ fun SendOverInternetTab(
                     textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(24.dp))
-                // Always black-on-white so any scanner can read it.
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(0.8f)
-                        .aspectRatio(1f)
-                        .background(Color.White, RoundedCornerShape(16.dp))
-                        .padding(12.dp),
-                ) {
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = stringResource(R.string.internet_qr_a11y),
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Fit,
-                    )
-                }
+                QrCard(bitmap, stringResource(R.string.internet_qr_a11y))
                 Spacer(Modifier.height(24.dp))
                 CircularProgressIndicator()
                 Spacer(Modifier.height(8.dp))
@@ -187,10 +167,10 @@ fun SendOverInternetTab(
             }
         }
 
-        if (failed) {
+        failure?.let { message ->
             Spacer(Modifier.height(16.dp))
             Text(
-                text = stringResource(R.string.error_ticket_failed),
+                text = message,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.error,
                 textAlign = TextAlign.Center,

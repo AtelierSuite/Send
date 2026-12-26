@@ -17,8 +17,6 @@
     <string name="action_cancel">Cancel</string>
     <!-- Generic confirmation button that closes a finished screen. -->
     <string name="action_done">Done</string>
-    <!-- Generic button that dismisses a sheet without acting. -->
-    <string name="action_close">Close</string>
     <!-- Button that acknowledges an alert. -->
     <string name="action_ok">OK</string>
     <!-- Button that refuses an incoming file offer. -->
@@ -31,8 +29,6 @@
     <string name="action_send_files">Send Files…</string>
     <!-- Button that opens the system file picker. -->
     <string name="action_choose_files">Choose Files</string>
-    <!-- Button that opens the system photo picker. -->
-    <string name="action_choose_photos">Choose Photos or Videos</string>
     <!-- Menu item: send photos and videos rather than documents. -->
     <string name="action_photos_and_videos">Photos &amp; Videos</string>
     <!-- Menu item: send documents rather than photos. -->
@@ -43,22 +39,12 @@
     <string name="action_dismiss">Dismiss</string>
     <!-- Button that removes a paired device and the key stored for it. -->
     <string name="action_unpair">Unpair</string>
-    <!-- Button that restarts a failed attempt. -->
-    <string name="action_try_again">Try Again</string>
     <!-- Button that postpones a security warning without acting on it. -->
     <string name="action_not_now">Not Now</string>
     <!-- Button that starts pairing again after a security key changed. -->
     <string name="action_pair_again">Pair Again</string>
-    <!-- Button that opens the camera to scan a pairing code. -->
-    <string name="action_scan_qr">Scan QR Code</string>
-    <!-- Button that copies this device's pairing code to the clipboard. -->
-    <string name="action_copy_code">Copy Code</string>
     <!-- Accessibility label for the copy button next to the pairing code. -->
     <string name="action_copy_pairing_code">Copy Pairing Code</string>
-    <!-- Confirmation shown on the copy button right after a copy. -->
-    <string name="action_copied">Copied</string>
-    <!-- Button that generates a fresh pairing code. -->
-    <string name="action_new_code">New Code</string>
     <!-- Button that pairs using a pairing code the user pasted. -->
     <string name="action_pair_with_pasted">Pair with Pasted Code</string>
     <!-- Button confirming that both devices show the same six-digit code. -->
@@ -103,32 +89,14 @@
     <string name="share_preparing">Preparing to share…</string>
     <!-- Message shown when the share sheet handed Send nothing it can send. -->
     <string name="share_nothing">There is nothing to send.</string>
-    <!-- Status inside the system share sheet while Send copies the shared files. -->
-    <string name="share_ext_preparing">Preparing to send…</string>
     <!-- Share-shortcut label for a paired device with no name of its own. -->
     <string name="shortcut_fallback_name">Send device</string>
-    <!-- Where a received photo or video was stored: the system Photos library. -->
-    <string name="storage_location_photos">Photos</string>
-    <!-- Where a received document was stored: the system Files app. -->
-    <string name="storage_location_files">Files</string>
-    <!-- Where a received file was stored: the Downloads folder. -->
-    <string name="storage_location_downloads">Downloads</string>
     <!-- Stand-in shown for a device that advertises no name of its own. -->
     <string name="peer_unnamed">Unnamed Device</string>
-    <!-- Navigation title of the sheet asking whether to accept files. -->
-    <string name="offer_nav_incoming">Incoming Files</string>
-    <!-- Navigation title while files are being received. -->
-    <string name="offer_nav_receiving">Receiving</string>
     <!-- Label confirming the sender is already paired. -->
     <string name="offer_paired_device">Paired device</string>
     <!-- Warning above the sender's verification phrase on the accept sheet. -->
     <string name="offer_unpaired_warning">Not paired. Check that the words below match the ones on the sender\'s screen.</string>
-    <!-- Heading above this device's own verification phrase. -->
-    <string name="verify_your_phrase_title">Your Verification Phrase</string>
-    <!-- Explanation under this device's own verification phrase. -->
-    <string name="verify_your_phrase_body">The other device will ask you to confirm that these words match before it accepts.</string>
-    <!-- Accessibility description of the verification phrase block. %1$s is the phrase. -->
-    <string name="verify_your_phrase_a11y">Your verification phrase: %1$s. The other device will ask you to confirm that these words match.</string>
     <!-- Settings label for this device's verification phrase. -->
     <string name="verify_phrase_title">Verification Phrase</string>
     <!-- Settings explanation of the verification phrase. -->
@@ -141,44 +109,20 @@
     <string name="transfer_sending_to">Sending to %1$s</string>
     <!-- Header while receiving. %1$s is a device name. -->
     <string name="transfer_receiving_from">Receiving from %1$s</string>
-    <!-- Navigation title while a send is in progress. -->
-    <string name="transfer_nav_sending">Sending</string>
-    <!-- Navigation title of the screen that picks what to send. -->
-    <string name="transfer_nav_send_files">Send Files</string>
     <!-- Title of the dialog choosing what to send. %1$s is a device name. -->
     <string name="transfer_send_to_title">Send to %1$s</string>
-    <!-- Status line while this device waits for the user's own answer. -->
-    <string name="transfer_state_awaiting_consent">Waiting for your response</string>
-    <!-- Status line while waiting for the other device to answer. -->
-    <string name="transfer_state_connecting">Waiting for the other device…</string>
     <!-- Status line for a transfer the user stopped. -->
     <string name="transfer_state_cancelled">Cancelled</string>
     <!-- Status line for a transfer that finished, when no detail is available. -->
     <string name="transfer_state_done">Done</string>
-    <!-- Appended to a failure that can continue later. %1$s is the failure message. -->
-    <string name="transfer_resumable">%1$s Send can pick up where it left off.</string>
     <!-- Progress line. %1$s is bytes done, %2$s the total. -->
     <string name="transfer_progress_bytes">%1$s of %2$s</string>
     <!-- Transfer speed. %1$s is a formatted byte size such as 12 MB. -->
     <string name="transfer_progress_rate">%1$s/s</string>
     <!-- Estimated time left. %1$s is a formatted duration. -->
     <string name="transfer_progress_eta">About %1$s left</string>
-    <!-- Per-file line after a file is stored. %1$s is its size, %2$s the location. -->
-    <string name="transfer_saved_to">%1$s · Saved to %2$s</string>
     <!-- Status while connecting. %1$s is a device name. -->
     <string name="transfer_connecting_to">Connecting to %1$s…</string>
-    <!-- Status while connecting to a device whose name is not known yet. -->
-    <string name="transfer_connecting_generic">Connecting to the other device…</string>
-    <!-- Status while files are being prepared for sending. -->
-    <string name="transfer_preparing">Preparing…</string>
-    <!-- Short duration. %1$d is a whole number of seconds. -->
-    <string name="duration_seconds">%1$d s</string>
-    <!-- Duration in whole minutes. %1$d is the number of minutes. -->
-    <string name="duration_minutes">%1$d min</string>
-    <!-- Duration. %1$d is minutes, %2$d is seconds. -->
-    <string name="duration_minutes_seconds">%1$d min %2$d s</string>
-    <!-- Duration. %1$d is hours, %2$d is minutes. -->
-    <string name="duration_hours_minutes">%1$d h %2$d min</string>
     <!-- Name of the Android notification channel for transfers. -->
     <string name="notification_channel_name">Transfers</string>
     <!-- Description of the Android notification channel for transfers. -->
@@ -213,14 +157,8 @@
     <string name="pairing_show_expiry">This code works once and expires after 2 minutes.</string>
     <!-- Accessibility label for the QR image. -->
     <string name="pairing_qr_a11y">Pairing QR code</string>
-    <!-- Instructions on the scan tab. -->
-    <string name="pairing_scan_body">Point the camera at the pairing code shown in Send on the other device.</string>
     <!-- Instructions under the live camera view. -->
     <string name="pairing_scan_focus_hint">Point the camera at the pairing code on the other device. Tap to focus.</string>
-    <!-- Prompt shown over the camera while scanning. -->
-    <string name="pairing_scan_prompt">Scan the code shown on the other device</string>
-    <!-- Instructions on a computer, which pairs by pasting rather than scanning. -->
-    <string name="pairing_scan_body_desktop">Copy the pairing code from the other device and paste it below.</string>
     <!-- Label of the text field for a pasted pairing code. -->
     <string name="pairing_paste_label">Pairing Code</string>
     <!-- Hint offering the paste route when there is no camera. -->
@@ -233,8 +171,6 @@
     <string name="pairing_success_title">Paired with %1$s</string>
     <!-- Explanation after a successful pairing. -->
     <string name="pairing_success_body">Send trusts this device from now on. You will not need to compare verification phrases with it again.</string>
-    <!-- Title shown when pairing did not succeed. -->
-    <string name="pairing_failed_title">Pairing Failed</string>
     <!-- Title when pairing with a named device failed. %1$s is a device name. -->
     <string name="pairing_failed_title_named">Send Couldn\'t Pair with %1$s</string>
     <!-- Question asking whether to pair. %1$s is a device name. -->
@@ -243,8 +179,6 @@
     <string name="sas_body">Both devices show a six-digit code. Continue only if the two codes are the same.</string>
     <!-- Countdown until the verification code expires. %1$d is seconds left. -->
     <string name="sas_expires_in">Expires in %1$d s</string>
-    <!-- Status while the other device confirms the verification code. -->
-    <string name="sas_confirming">Confirming…</string>
     <!-- Title of the warning that a paired device's key changed. -->
     <string name="keychanged_title">Security Key Changed</string>
     <!-- Body of the security-key warning. %1$s is a device name. -->
@@ -257,10 +191,6 @@
     <string name="keychanged_presented_unknown">Not available: the connection failed before its key could be read.</string>
     <!-- Advice under the two verification phrases in the security warning. -->
     <string name="keychanged_advice">Ask the owner to read their device\'s verification phrase aloud. Pair again only if it matches the second phrase.</string>
-    <!-- Warning on a paired-device row whose key changed. -->
-    <string name="keychanged_row_warning">Key changed. Pair again to continue.</string>
-    <!-- Settings section header for this device's own name. -->
-    <string name="settings_section_device">Device</string>
     <!-- Label of the field holding the name other devices see. -->
     <string name="settings_display_name">Display Name</string>
     <!-- Helper text under the display-name field. -->
@@ -277,46 +207,30 @@
     <string name="settings_visibility_paired_desc">Nearby devices can see this device, but only paired devices can send to it.</string>
     <!-- Option: this device is hidden and cannot receive. -->
     <string name="settings_visibility_off">Off</string>
-    <!-- Settings section header for pairing. -->
-    <string name="settings_section_pairing">Pairing</string>
-    <!-- Explanation of what pairing buys the user. -->
-    <string name="settings_pairing_footer">Paired devices confirm each other\'s identity automatically, so transfers between them never ask you to compare verification phrases.</string>
     <!-- Settings section header listing paired devices. -->
     <string name="settings_section_paired_devices">Paired Devices</string>
     <!-- Shown when nothing is paired yet. -->
     <string name="settings_paired_devices_empty">No paired devices yet. Use Pair a Device to add one.</string>
-    <!-- Explanation of what unpairing does. -->
-    <string name="settings_paired_devices_footer">Unpairing removes the stored key. The next transfer from that device is untrusted until you pair again.</string>
     <!-- Date a device was paired. %1$s is a formatted date. -->
     <string name="settings_paired_on">Paired on %1$s</string>
-    <!-- Settings section header for this device's identity. -->
-    <string name="settings_section_this_device">This Device</string>
     <!-- Label of this device's permanent identifier. -->
     <string name="settings_device_id">Device ID</string>
     <!-- Helper text under the device identifier. -->
     <string name="settings_device_id_footer">Identifies this device to others when pairing.</string>
     <!-- Placeholder shown until Send has finished starting up. -->
     <string name="settings_starting">Starting…</string>
-    <!-- Settings section header shown only when something went wrong. -->
-    <string name="settings_section_problem">Problem</string>
     <!-- Description of the Off option. -->
     <string name="settings_visibility_off_desc">This device is hidden and cannot receive files. You can still see other devices and send to them.</string>
-    <!-- Alert title when a send could not start. -->
-    <string name="error_send_failed_title">Couldn\'t Send Files</string>
     <!-- Fallback body when a send could not start. -->
     <string name="error_send_failed_body">Those files couldn\'t be sent. Try again.</string>
     <!-- Shown when the chosen files could not be read. -->
     <string name="error_files_unreadable">Those files couldn\'t be read. Try choosing them again.</string>
-    <!-- Shown when picked photos or videos could not be prepared. -->
-    <string name="error_files_unprepared">Those items couldn\'t be prepared for sending. Try again.</string>
+    <!-- Shown when some of the chosen or shared files could not be read and the rest were sent. -->
+    <string name="error_files_skipped">Some files couldn\'t be read, so they were not sent.</string>
     <!-- Shown when a device has been seen but not reached yet. %1$s is a device name. -->
     <string name="error_still_resolving">Send is still finding %1$s. Try again in a moment.</string>
-    <!-- Shown when no address for a device could be worked out. %1$s is a device name. -->
-    <string name="error_unreachable">Send couldn\'t work out how to reach “%1$s”. It may have just gone offline.</string>
     <!-- Shown when a received file could not be stored. -->
     <string name="error_save_failed">Send couldn\'t save this file.</string>
-    <!-- Shown when the folder for received files cannot be used. -->
-    <string name="error_storage_unavailable">Send couldn\'t reach the folder for received files. Check that there is free space and try again.</string>
     <!-- Core error: the other device accepts paired devices only. -->
     <string name="error_pairing_required">That device only accepts files from devices it has paired with.</string>
     <!-- Core error: incompatible Send versions. -->
@@ -331,8 +245,6 @@
     <string name="error_pairing_not_a_code">That is not a Send pairing code. Scan the code shown under Pair a Device on the other device.</string>
     <!-- Shown when pairing reached a device that accepts pairing only while it shows its code. -->
     <string name="error_pairing_needs_code">That device accepts pairing only while it shows its pairing code. Scan the code shown under Pair a Device on the other device.</string>
-    <!-- Core error: the pairing code is no longer valid. -->
-    <string name="error_pairing_expired">That pairing code has expired. Ask for a fresh one.</string>
     <!-- Shown when a pasted or scanned pairing code was already too old. -->
     <string name="error_pairing_code_expired_detail">That pairing code has expired. Pairing codes last two minutes. Show a fresh one on the other device and scan it again.</string>
     <!-- Generic pairing failure with no more detail available. -->
@@ -433,15 +345,10 @@
         <item quantity="one">Received %1$d File</item>
         <item quantity="other">Received %1$d Files</item>
     </plurals>
-    <string name="pairing_tab_internet">Internet</string>
     <string name="pairing_scan_accepts">Pairing codes and internet codes both work here.</string>
     <string name="pairing_code_detected">Code Detected</string>
-    <string name="internet_intro_body">Send can also connect over the internet, for a device that is not on this network. Get a code, then give it to the device that will send the files.</string>
     <string name="internet_service_note">Getting a code contacts the Send server so the two devices can find each other. It never sees file names or contents, and files travel directly between the devices whenever a direct route exists.</string>
     <string name="internet_preparing">Getting a code ready. This takes a few seconds.</string>
-    <string name="internet_ready_body">Scan this code with the device that will send the files, or copy it and send it over a channel you trust.</string>
-    <string name="internet_expiry">This code works once and expires after two minutes.</string>
-    <string name="action_get_internet_code">Get a Code</string>
     <string name="internet_qr_a11y">Internet code as a QR code</string>
     <string name="error_ticket_failed">Send could not get an internet code. Check the connection and try again.</string>
     <string name="settings_section_internet">Internet Connections</string>
@@ -453,17 +360,14 @@
     <string name="error_internet_server_invalid">That server address is not valid. Send kept the previous setting.</string>
     <string name="settings_internet_off">Off</string>
     <string name="settings_internet_off_footer">Send turns internet transfers off and contacts nothing. Sending works only between devices on the same network.</string>
-    <string name="internet_off_body">Internet transfers are off. Turn them on in Settings to get a code.</string>
     <string name="error_internet_off">That is an internet code, and internet transfers are off. Turn them on in Settings.</string>
     <string name="other_device_title">Other Device</string>
     <string name="other_device_subtitle">Not on this network</string>
     <string name="other_device_body">Scan the code from the device you want to send to, or paste it below.</string>
     <string name="other_device_connecting_body">Connecting over the internet takes longer than on a local network.</string>
-    <string name="other_device_scan_prompt">Scan the code from the other device</string>
     <string name="error_relay_file_too_large">Send could not connect the two devices directly. Over an indirect connection, files must be under %1$s. Try again, or use a network that allows a direct connection.</string>
     <string name="other_device_send">Send</string>
     <string name="other_device_receive">Receive</string>
-    <string name="internet_send_title">Send Over Internet</string>
     <string name="internet_send_intro_body">Choose files, then show the code to the device that will receive them.</string>
     <string name="internet_send_ready_body">Scan this with the device that will receive the files.</string>
     <string name="internet_send_waiting">Waiting for the other device.</string>

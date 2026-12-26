@@ -17,7 +17,6 @@ final class RealCore: WoooshCore {
     private var started = false
     private var translateTask: Task<Void, Never>?
     private var peerInfo: [String: PeerRef] = [:]
-    private var manifests: [String: [FileMeta]] = [:]
 
     private(set) var deviceID: String?
     private(set) var fingerprintPhrase: String?
@@ -46,7 +45,7 @@ final class RealCore: WoooshCore {
             visibility: config.visibility.ffi,
             stagingDir: config.stagingDirectory.path,
             trustStorePath: config.trustStoreURL.path,
-            listenAddr: config.listenAddress
+            listenAddr: nil
         )
         // Off the main actor: `start` calls the KeyStore synchronously, and a
         // Keychain prompt on the main thread freezes the UI.
@@ -154,32 +153,22 @@ final class RealCore: WoooshCore {
         }.value
     }
 
-    func ticketInfo(for ticket: String) -> TicketInfo? {
-        guard let info = try? WoooshCoreFFI.parseInternetTicket(ticket: ticket) else { return nil }
-        return TicketInfo(
-            publicKey: info.nodeId,
-            deviceID: info.deviceId,
-            deviceName: info.deviceName,
-            expired: info.expired
-        )
-    }
-
     @discardableResult
-    func peerHint(forTicket ticket: String) -> PeerRef? {
-        guard let info = ticketInfo(for: ticket) else { return nil }
+    func ticketHint(for ticket: String) -> TicketHint? {
+        guard let info = try? WoooshCoreFFI.parseInternetTicket(ticket: ticket) else { return nil }
         let ref = PeerRef(
-            id: info.deviceID,
+            id: info.deviceId,
             displayName: info.deviceName ?? "Scanned Device",
             deviceType: nil,
-            fingerprint: fingerprintPhrase(forPublicKey: info.publicKey) ?? "",
-            publicKey: info.publicKey
+            fingerprint: fingerprintPhrase(forPublicKey: info.nodeId) ?? "",
+            publicKey: info.nodeId
         )
-        peerInfo[info.deviceID] = ref
-        return ref
+        peerInfo[info.deviceId] = ref
+        return TicketHint(peer: ref, ticketID: info.ticketId)
     }
 
     func redeemTicket(_ ticket: String) {
-        peerHint(forTicket: ticket)
+        ticketHint(for: ticket)
         let ffi = self.ffi
         Task.detached(priority: .userInitiated) {
             // Success arrives as TicketRedeemed: this path never pairs (§9.4).
@@ -206,17 +195,25 @@ final class RealCore: WoooshCore {
         } catch {
             // A transfer row always appears, so fail through the event stream.
             let tid = TransferID(raw: UUID().uuidString)
-            let message = coreErrorMessage(error)
-            Task { [weak self] in
-                self?.emit(.transferError(transferID: tid, message: message, resumable: false))
-            }
+            emitFailure(tid, error)
             return tid
         }
     }
 
+    /// `transferErrorMessage` turns the core's text into copy, so this passes it on raw.
+    private func emitFailure(_ transferID: TransferID, _ error: Error) {
+        let message = (error as? WoooshCoreFFI.WoooshError).map(coreErrorText) ?? ""
+        emit(.transferError(transferID: transferID, message: message, resumable: false))
+    }
+
     func respondToOffer(transferID: TransferID, acceptedFileIDs: [UInt32]) {
-        perform("respondToOffer") {
-            try self.ffi.respondToOffer(transferId: transferID.raw, acceptedFileIds: acceptedFileIDs)
+        do {
+            try ffi.respondToOffer(transferId: transferID.raw, acceptedFileIds: acceptedFileIDs)
+        } catch {
+            logger.error("respondToOffer failed: \(coreErrorMessage(error))")
+            // The core keeps a failed offer open, so the sender would wait for an answer.
+            try? ffi.respondToOffer(transferId: transferID.raw, acceptedFileIds: [])
+            emitFailure(transferID, error)
         }
     }
 
@@ -241,10 +238,6 @@ final class RealCore: WoooshCore {
 
     func fingerprintPhrase(forPublicKey publicKey: Data) -> String? {
         try? WoooshCoreFFI.fingerprintPhraseFor(pubkey: publicKey)
-    }
-
-    func deviceID(forPublicKey publicKey: Data) -> String? {
-        try? WoooshCoreFFI.deviceIdFor(pubkey: publicKey)
     }
 
     // MARK: - Event translation (main actor)
@@ -272,7 +265,7 @@ final class RealCore: WoooshCore {
         case .pairingSas(let peerId, let code):
             emit(.pairingSAS(peer: peerRef(for: peerId), sixDigits: code))
 
-        case .ticketRedeemed(let peerId, let peerPubkey, let deviceName):
+        case .ticketRedeemed(let peerId, let peerPubkey, let deviceName, let ticketId, let published):
             let ref = PeerRef(
                 id: peerId,
                 displayName: deviceName.isEmpty ? L.t("peer_unnamed") : deviceName,
@@ -281,7 +274,7 @@ final class RealCore: WoooshCore {
                 publicKey: peerPubkey
             )
             peerInfo[peerId] = ref
-            emit(.ticketRedeemed(peer: ref))
+            emit(.ticketRedeemed(peer: ref, ticketID: ticketId, published: published))
 
         case .pairingResult(let peerId, let peerPubkey, let fingerprint,
                             let success, let message):
@@ -297,7 +290,7 @@ final class RealCore: WoooshCore {
                                 message: success ? nil : pairingFailureMessage(message)))
 
         case .incomingOffer(let transferId, let peerId, let peerPubkey, let fromName,
-                            let deviceType, let trusted, let fingerprint, let files, _):
+                            let deviceType, let trusted, let fingerprint, let files, _, let ticketId):
             let ref = PeerRef(
                 id: peerId,
                 displayName: fromName,
@@ -307,13 +300,11 @@ final class RealCore: WoooshCore {
             )
             peerInfo[peerId] = ref
             let manifest = files.map(FileMeta.init(ffi:))
-            manifests[transferId] = manifest
             emit(.incomingOffer(transferID: TransferID(raw: transferId), from: ref,
-                                trusted: trusted, manifest: manifest))
+                                trusted: trusted, manifest: manifest, ticketID: ticketId))
 
         case .transferStarted(let transferId, let peerId, let direction, let files, _):
             let manifest = files.map(FileMeta.init(ffi:))
-            manifests[transferId] = manifest
             emit(.transferStarted(transferID: TransferID(raw: transferId), peerID: peerId,
                                   outgoing: direction == .send, manifest: manifest))
 
@@ -329,7 +320,6 @@ final class RealCore: WoooshCore {
                             stagedURL: URL(fileURLWithPath: stagedPath), kind: kind.appKind))
 
         case .transferDone(let transferId, let okFiles, _, let bytesTransferred, let durationMs):
-            manifests[transferId] = nil
             emit(.transferDone(
                 transferID: TransferID(raw: transferId),
                 summary: TransferSummary(fileCount: Int(okFiles),
@@ -424,8 +414,7 @@ private extension TrustedPeerInfo {
             displayName: ffi.deviceName,
             deviceType: ffi.deviceType?.appType,
             fingerprint: ffi.fingerprint,
-            pairedAt: Date(timeIntervalSince1970: TimeInterval(ffi.pairedAt)),
-            lastSeen: Date(timeIntervalSince1970: TimeInterval(ffi.lastSeen))
+            pairedAt: Date(timeIntervalSince1970: TimeInterval(ffi.pairedAt))
         )
     }
 }
@@ -475,6 +464,7 @@ enum RelayLimit {
 }
 
 func coreErrorMessage(_ error: Error) -> String {
+    if let error = error as? AppModel.ConnectionError { return error.localizedDescription }
     guard let error = error as? WoooshCoreFFI.WoooshError else {
         return L.t("error_transfer_failed")
     }
@@ -538,6 +528,10 @@ func pairingFailureMessage(_ raw: String?) -> String {
 /// A thrown pairing call: the same mapping, from the error's own core text.
 func pairingFailureMessage(for error: Error) -> String {
     guard let error = error as? WoooshCoreFFI.WoooshError else { return coreErrorMessage(error) }
+    return pairingFailureMessage(coreErrorText(error))
+}
+
+private func coreErrorText(_ error: WoooshCoreFFI.WoooshError) -> String {
     // `localizedDescription` is UniFFI's `String(reflecting:)`, which wraps the text in the case name.
     switch error {
     case .NotStarted(let message), .AlreadyStarted(let message), .Io(let message),
@@ -548,7 +542,7 @@ func pairingFailureMessage(for error: Error) -> String {
          .InvalidArgument(let message), .RelayFileTooLarge(let message),
          .RelayUnavailable(let message), .RendezvousQuota(let message),
          .RendezvousUnavailable(let message), .RendezvousRetry(let message):
-        return pairingFailureMessage(message)
+        return message
     }
 }
 
@@ -564,5 +558,11 @@ func transferErrorMessage(_ raw: String) -> String {
     }
     if text.contains("cancel") { return L.t("transfer_state_cancelled") }
     if text.contains("timed out") || text.contains("timeout") { return L.t("error_no_answer") }
+    if text.contains("pairing_required") { return L.t("error_pairing_required") }
+    if text.contains("version_mismatch") { return L.t("error_version_mismatch") }
+    if text.contains("key_changed") { return L.t("error_key_changed") }
+    if text.hasPrefix("i/o error") { return L.t("error_io") }
+    if text.hasPrefix("unknown transfer") { return L.t("error_unknown_transfer") }
+    if text.hasPrefix("unknown peer") { return L.t("error_unknown_peer") }
     return L.t("error_transfer_failed")
 }

@@ -1,22 +1,18 @@
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.CompilerServices;
 using Wooosh.Core;
 using Wooosh.Localization;
+using Wooosh.ViewModels;
 
 namespace Wooosh.Peers;
 
 /// <summary>Mutated in place, never re-inserted: rows must never move (DESIGN.md §5).</summary>
-public sealed partial class Peer : INotifyPropertyChanged
+public sealed partial class Peer : ObservableObject
 {
     /// <summary>Rotating discovery ID (PROTOCOL.md §3.1) and the de-duplication key.</summary>
     public required string Rid { get; init; }
-
-    /// <summary>The permanent ordering key: written once, on a monotonic clock that cannot jump.</summary>
-    public required long DiscoveredAtTicks { get; init; }
 
     private string _displayName = string.Empty;
     public string DisplayName
@@ -131,21 +127,4 @@ public sealed partial class Peer : INotifyPropertyChanged
                 : $"{host}:{Port}";
         }
     }
-
-    public event PropertyChangedEventHandler? PropertyChanged;
-
-    private bool Set<T>(ref T field, T value, [CallerMemberName] string? name = null)
-    {
-        if (EqualityComparer<T>.Default.Equals(field, value))
-        {
-            return false;
-        }
-
-        field = value;
-        Raise(name);
-        return true;
-    }
-
-    private void Raise(string? name) =>
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }

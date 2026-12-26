@@ -18,6 +18,7 @@ import com.tsubuzaki.WoooshGo.settings.Visibility
 import com.tsubuzaki.WoooshGo.share.OutboxRepository
 import com.tsubuzaki.WoooshGo.transfer.OutgoingOffer
 import com.tsubuzaki.WoooshGo.transfer.TransferUi
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -42,27 +43,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** The core boots asynchronously, so poll until it answers (PROTOCOL.md §2). */
-    val deviceIdFormatted: StateFlow<String?> = flow {
+    private fun fromCore(read: () -> String?): StateFlow<String?> = flow {
         while (true) {
-            val id = app.core.deviceId()
-            if (id != null) {
-                emit(id)
+            val value = read()
+            if (value != null) {
+                emit(value)
                 return@flow
             }
             delay(200)
         }
     }.stateIn(viewModelScope + Dispatchers.IO, SharingStarted.Eagerly, null)
 
-    val fingerprintPhrase: StateFlow<String?> = flow {
-        while (true) {
-            val phrase = app.core.fingerprintPhrase()
-            if (phrase != null) {
-                emit(phrase)
-                return@flow
-            }
-            delay(200)
-        }
-    }.stateIn(viewModelScope + Dispatchers.IO, SharingStarted.Eagerly, null)
+    val deviceIdFormatted: StateFlow<String?> = fromCore { app.core.deviceId() }
+
+    val fingerprintPhrase: StateFlow<String?> = fromCore { app.core.fingerprintPhrase() }
 
     val transfers: StateFlow<List<TransferUi>> = app.transferManager.transfers
     val hasActiveTransfers: StateFlow<Boolean> = app.transferManager.hasActiveTransfers
@@ -124,8 +118,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun sendStaged(peer: Peer) {
         val staged = app.outbox.staged.value ?: return
         app.outbox.clear()
-        app.transferManager.sendToPeer(peer, staged.uris)
+        app.transferManager.sendToPeer(peer, staged.uris) { holdAgain(staged) }
     }
+
+    fun sendDirectShare(peer: Peer, deviceId: String) {
+        val staged = app.outbox.staged.value ?: return
+        app.outbox.clear()
+        app.transferManager.sendToPeer(peer, staged.uris, onlyTo = deviceId) { holdAgain(staged) }
+    }
+
+    /** Without the target, or an unreachable Direct Share device would be dialled in a loop. */
+    private fun holdAgain(share: OutboxRepository.StagedShare) {
+        if (app.outbox.staged.value == null) holdFiles(share.uris)
+    }
+
+    fun holdFiles(uris: List<Uri>) = app.outbox.arm(OutboxRepository.StagedShare(uris))
 
     fun dismissStaged() = app.outbox.clear()
 
@@ -155,14 +162,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Via the manager, not the core: it owns the in-progress state and the timeout. */
     fun pairWithQr(payload: String) = app.pairingManager.pairWithScannedCode(payload)
 
+    private val sendTicketGeneration = AtomicInteger(0)
+
     /** Throws rather than swallowing: a slow server must not look like a broken one. */
     suspend fun beginInternetTicket(): String {
+        val generation = sendTicketGeneration.incrementAndGet()
         // A redemption of the *previous* code must not fire this one's send.
         app.transferManager.clearTicketRedeemedPeer()
-        return app.core.beginInternetTicket()
+        val ticket = app.core.beginInternetTicket()
+        if (sendTicketGeneration.get() != generation) {
+            app.core.endInternetTicket()
+            return ticket
+        }
+        app.core.parseTicket(ticket)?.let {
+            app.transferManager.expectTicketRedemption(it.ticketId)
+        }
+        return ticket
     }
 
     fun endInternetTicket() {
+        sendTicketGeneration.incrementAndGet()
         app.core.endInternetTicket()
         app.transferManager.clearTicketRedeemedPeer()
         internetOutbox = emptyList()
@@ -171,13 +190,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var internetOutbox: List<Uri> = emptyList()
 
     fun stageInternetSend(uris: List<Uri>) {
+        sendTicketGeneration.incrementAndGet()
+        app.transferManager.clearTicketRedeemedPeer()
         internetOutbox = uris
     }
 
     val ticketRedeemedPeerId: StateFlow<String?> = app.transferManager.ticketRedeemedPeerId
-
-    /** Clearing the id stops a redemption *this* device made replaying as an outgoing send. */
-    fun ticketRedemptionHandled() = app.transferManager.clearTicketRedeemedPeer()
 
     /** The core refuses unless that peer really redeemed, so a stray call cannot leak files. */
     fun completeInternetSend(peerId: String) {

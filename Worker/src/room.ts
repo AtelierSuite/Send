@@ -10,7 +10,7 @@ import { makeCredential, verifyEvidence } from "./attest/tpm";
 import { b64Decode, b64urlEncode, bytesEqual, concat, randomBytes, sha256, utf8 } from "./bytes";
 import { ADMISSION_TOKEN_TTL_MS, KEY_CREDENTIAL_TTL_MS, LONE_OCCUPANT_TTL_MS, QUOTA_ROOMS_PER_DAY, type Env, type Tier } from "./env";
 import type { Quota } from "./quota";
-import { openAdmission, openKeyCredential, quotaKey, sealAdmission, sealKeyCredential, utcDay } from "./token";
+import { openAdmission, openKeyCredential, quotaKey, sealAdmission, sealKeyCredential } from "./token";
 
 export type Role = "pub" | "redeem" | "peer" | "pair";
 
@@ -89,7 +89,6 @@ export class Room extends DurableObject<Env> {
   }
 
   async fetch(req: Request): Promise<Response> {
-    if (req.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426 });
     const role = new URL(req.url).searchParams.get("role") as Role | null;
     if (!role || !["pub", "redeem", "peer", "pair"].includes(role)) return new Response("bad role", { status: 400 });
 
@@ -261,7 +260,7 @@ export class Room extends DurableObject<Env> {
       if (!(await quota.take(QUOTA_ROOMS_PER_DAY[tier]))) return this.fail(ws, "quota");
     }
     const token = issueToken
-      ? await sealAdmission(this.env, { tier, qk, day: utcDay(), exp: Date.now() + ADMISSION_TOKEN_TTL_MS })
+      ? await sealAdmission(this.env, { tier, qk, exp: Date.now() + ADMISSION_TOKEN_TTL_MS })
       : undefined;
     a.state = "admitted";
     a.tier = tier;

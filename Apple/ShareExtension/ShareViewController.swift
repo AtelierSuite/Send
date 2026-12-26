@@ -165,7 +165,7 @@ final class ShareBatchExporter {
                 return
             }
             let name = url.lastPathComponent.isEmpty ? "Item \(index + 1)" : url.lastPathComponent
-            let destination = Self.uniqueDestination(for: name, in: batchDir)
+            let destination = AppGroup.uniqueDestination(for: name, in: batchDir)
             do {
                 try FileManager.default.copyItem(at: url, to: destination)
                 completion(true)
@@ -188,18 +188,5 @@ final class ShareBatchExporter {
             }
         }
         return provider.registeredTypeIdentifiers.first
-    }
-
-    private static func uniqueDestination(for filename: String, in directory: URL) -> URL {
-        let base = (filename as NSString).deletingPathExtension
-        let ext = (filename as NSString).pathExtension
-        var candidate = directory.appendingPathComponent(filename)
-        var counter = 2
-        while FileManager.default.fileExists(atPath: candidate.path) {
-            let name = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
-            candidate = directory.appendingPathComponent(name)
-            counter += 1
-        }
-        return candidate
     }
 }

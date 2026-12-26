@@ -92,20 +92,20 @@ final class BackgroundTransferTask {
         apply(snapshot, to: task)
     }
 
-    func finish(_ snapshot: Snapshot?, success: Bool) {
+    func finish() {
         guard let identifier = sessionIdentifier else { return }
         sessionIdentifier = nil
         onStop = nil
         lastPush = 0
         if let task {
-            if let snapshot { apply(snapshot, to: task) }
-            task.setTaskCompleted(success: success)
+            // `success` reports only that the session ended in an orderly way.
+            task.setTaskCompleted(success: true)
         } else {
             // Submitted but never started: withdraw, or it launches into a dead session.
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
         }
         task = nil
-        logger.info("Ended background task \(identifier, privacy: .public) success=\(success).")
+        logger.info("Ended background task \(identifier, privacy: .public).")
     }
 
     // MARK: - Internals

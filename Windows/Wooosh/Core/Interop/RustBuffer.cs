@@ -13,8 +13,6 @@ internal struct RustBuffer
     public ulong Len;
     public IntPtr Data;
 
-    public static RustBuffer Empty => new() { Capacity = 0, Len = 0, Data = IntPtr.Zero };
-
     public readonly byte[] ToBytes()
     {
         if (Data == IntPtr.Zero || Len == 0)

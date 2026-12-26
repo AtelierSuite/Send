@@ -29,9 +29,8 @@ async function open<T>(env: Env, purpose: string, token: string): Promise<T | nu
 
 export interface AdmissionToken {
   tier: Tier;
-  /** Quota key, already rotated for `day`. */
+  /** Quota key, rotated for the day the token was issued. */
   qk: string;
-  day: string;
   exp: number;
 }
 

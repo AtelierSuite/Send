@@ -2392,6 +2392,7 @@ public struct TicketInfo {
     public var deviceName: String?
     public var expiresUnix: UInt64
     public var expired: Bool
+    public var ticketId: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -2405,12 +2406,13 @@ public struct TicketInfo {
          */deviceId: String, 
         /**
          * Unauthenticated hint, label only.
-         */deviceName: String?, expiresUnix: UInt64, expired: Bool) {
+         */deviceName: String?, expiresUnix: UInt64, expired: Bool, ticketId: String) {
         self.nodeId = nodeId
         self.deviceId = deviceId
         self.deviceName = deviceName
         self.expiresUnix = expiresUnix
         self.expired = expired
+        self.ticketId = ticketId
     }
 }
 
@@ -2436,6 +2438,9 @@ extension TicketInfo: Equatable, Hashable {
         if lhs.expired != rhs.expired {
             return false
         }
+        if lhs.ticketId != rhs.ticketId {
+            return false
+        }
         return true
     }
 
@@ -2445,6 +2450,7 @@ extension TicketInfo: Equatable, Hashable {
         hasher.combine(deviceName)
         hasher.combine(expiresUnix)
         hasher.combine(expired)
+        hasher.combine(ticketId)
     }
 }
 
@@ -2461,7 +2467,8 @@ public struct FfiConverterTypeTicketInfo: FfiConverterRustBuffer {
                 deviceId: FfiConverterString.read(from: &buf), 
                 deviceName: FfiConverterOptionString.read(from: &buf), 
                 expiresUnix: FfiConverterUInt64.read(from: &buf), 
-                expired: FfiConverterBool.read(from: &buf)
+                expired: FfiConverterBool.read(from: &buf), 
+                ticketId: FfiConverterString.read(from: &buf)
         )
     }
 
@@ -2471,6 +2478,7 @@ public struct FfiConverterTypeTicketInfo: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.deviceName, into: &buf)
         FfiConverterUInt64.write(value.expiresUnix, into: &buf)
         FfiConverterBool.write(value.expired, into: &buf)
+        FfiConverterString.write(value.ticketId, into: &buf)
     }
 }
 
@@ -2862,7 +2870,7 @@ public enum CoreEvent {
      * **Not a pairing:** nothing is written to the trust store and the
      * authorisation dies with the connection.
      */
-    case ticketRedeemed(peerId: String, peerPubkey: Data, deviceName: String
+    case ticketRedeemed(peerId: String, peerPubkey: Data, deviceName: String, ticketId: String, published: Bool
     )
     /**
      * `message` is the peer's device name on success, the reason on failure;
@@ -2870,7 +2878,7 @@ public enum CoreEvent {
      */
     case pairingResult(peerId: String, peerPubkey: Data, fingerprint: String, success: Bool, message: String?
     )
-    case incomingOffer(transferId: String, peerId: String, peerPubkey: Data, fromName: String, deviceType: DeviceType?, trusted: Bool, fingerprint: String, files: [OfferedFile], totalBytes: UInt64
+    case incomingOffer(transferId: String, peerId: String, peerPubkey: Data, fromName: String, deviceType: DeviceType?, trusted: Bool, fingerprint: String, files: [OfferedFile], totalBytes: UInt64, ticketId: String?
     )
     /**
      * Bytes can now flow; carries the resolved manifest for progress UI.
@@ -2925,13 +2933,13 @@ public struct FfiConverterTypeCoreEvent: FfiConverterRustBuffer {
         case 4: return .pairingSas(peerId: try FfiConverterString.read(from: &buf), code: try FfiConverterString.read(from: &buf)
         )
         
-        case 5: return .ticketRedeemed(peerId: try FfiConverterString.read(from: &buf), peerPubkey: try FfiConverterData.read(from: &buf), deviceName: try FfiConverterString.read(from: &buf)
+        case 5: return .ticketRedeemed(peerId: try FfiConverterString.read(from: &buf), peerPubkey: try FfiConverterData.read(from: &buf), deviceName: try FfiConverterString.read(from: &buf), ticketId: try FfiConverterString.read(from: &buf), published: try FfiConverterBool.read(from: &buf)
         )
         
         case 6: return .pairingResult(peerId: try FfiConverterString.read(from: &buf), peerPubkey: try FfiConverterData.read(from: &buf), fingerprint: try FfiConverterString.read(from: &buf), success: try FfiConverterBool.read(from: &buf), message: try FfiConverterOptionString.read(from: &buf)
         )
         
-        case 7: return .incomingOffer(transferId: try FfiConverterString.read(from: &buf), peerId: try FfiConverterString.read(from: &buf), peerPubkey: try FfiConverterData.read(from: &buf), fromName: try FfiConverterString.read(from: &buf), deviceType: try FfiConverterOptionTypeDeviceType.read(from: &buf), trusted: try FfiConverterBool.read(from: &buf), fingerprint: try FfiConverterString.read(from: &buf), files: try FfiConverterSequenceTypeOfferedFile.read(from: &buf), totalBytes: try FfiConverterUInt64.read(from: &buf)
+        case 7: return .incomingOffer(transferId: try FfiConverterString.read(from: &buf), peerId: try FfiConverterString.read(from: &buf), peerPubkey: try FfiConverterData.read(from: &buf), fromName: try FfiConverterString.read(from: &buf), deviceType: try FfiConverterOptionTypeDeviceType.read(from: &buf), trusted: try FfiConverterBool.read(from: &buf), fingerprint: try FfiConverterString.read(from: &buf), files: try FfiConverterSequenceTypeOfferedFile.read(from: &buf), totalBytes: try FfiConverterUInt64.read(from: &buf), ticketId: try FfiConverterOptionString.read(from: &buf)
         )
         
         case 8: return .transferStarted(transferId: try FfiConverterString.read(from: &buf), peerId: try FfiConverterString.read(from: &buf), direction: try FfiConverterTypeTransferDirection.read(from: &buf), files: try FfiConverterSequenceTypeOfferedFile.read(from: &buf), totalBytes: try FfiConverterUInt64.read(from: &buf)
@@ -2987,11 +2995,13 @@ public struct FfiConverterTypeCoreEvent: FfiConverterRustBuffer {
             FfiConverterString.write(code, into: &buf)
             
         
-        case let .ticketRedeemed(peerId,peerPubkey,deviceName):
+        case let .ticketRedeemed(peerId,peerPubkey,deviceName,ticketId,published):
             writeInt(&buf, Int32(5))
             FfiConverterString.write(peerId, into: &buf)
             FfiConverterData.write(peerPubkey, into: &buf)
             FfiConverterString.write(deviceName, into: &buf)
+            FfiConverterString.write(ticketId, into: &buf)
+            FfiConverterBool.write(published, into: &buf)
             
         
         case let .pairingResult(peerId,peerPubkey,fingerprint,success,message):
@@ -3003,7 +3013,7 @@ public struct FfiConverterTypeCoreEvent: FfiConverterRustBuffer {
             FfiConverterOptionString.write(message, into: &buf)
             
         
-        case let .incomingOffer(transferId,peerId,peerPubkey,fromName,deviceType,trusted,fingerprint,files,totalBytes):
+        case let .incomingOffer(transferId,peerId,peerPubkey,fromName,deviceType,trusted,fingerprint,files,totalBytes,ticketId):
             writeInt(&buf, Int32(7))
             FfiConverterString.write(transferId, into: &buf)
             FfiConverterString.write(peerId, into: &buf)
@@ -3014,6 +3024,7 @@ public struct FfiConverterTypeCoreEvent: FfiConverterRustBuffer {
             FfiConverterString.write(fingerprint, into: &buf)
             FfiConverterSequenceTypeOfferedFile.write(files, into: &buf)
             FfiConverterUInt64.write(totalBytes, into: &buf)
+            FfiConverterOptionString.write(ticketId, into: &buf)
             
         
         case let .transferStarted(transferId,peerId,direction,files,totalBytes):

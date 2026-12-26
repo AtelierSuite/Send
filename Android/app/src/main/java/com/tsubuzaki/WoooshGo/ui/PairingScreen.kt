@@ -3,7 +3,6 @@ package com.tsubuzaki.WoooshGo.ui
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,8 +19,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material.icons.outlined.Public
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -31,22 +28,17 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,8 +57,8 @@ import com.tsubuzaki.WoooshGo.R
 import com.tsubuzaki.WoooshGo.pairing.QrCodes
 import com.tsubuzaki.WoooshGo.pairing.QrScanner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Pairing UX (PROTOCOL.md §4 and §9). */
@@ -132,14 +124,20 @@ fun PairingScreen(
 private fun ShowCodeTab(beginPairingQr: () -> String) {
     var payload by remember { mutableStateOf<String?>(null) }
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var notReady by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.Default) {
-            val newPayload = beginPairingQr()
-            val bitmap = QrCodes.encode(newPayload, 720)
-            withContext(Dispatchers.Main) {
+        // Throws until the core has started, which happens in the background at launch.
+        while (payload == null) {
+            runCatching {
+                withContext(Dispatchers.Default) { beginPairingQr().let { it to QrCodes.encode(it, 720) } }
+            }.onSuccess { (newPayload, bitmap) ->
                 payload = newPayload
                 qrBitmap = bitmap
+                notReady = false
+            }.onFailure {
+                notReady = true
+                delay(500)
             }
         }
     }
@@ -169,22 +167,16 @@ private fun ShowCodeTab(beginPairingQr: () -> String) {
             ) {
                 CircularProgressIndicator()
             }
-        } else {
-            // Always black-on-white so any scanner can read it, whatever the theme.
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.8f)
-                    .aspectRatio(1f)
-                    .background(Color.White, RoundedCornerShape(16.dp))
-                    .padding(12.dp),
-            ) {
-                Image(
-                    bitmap = bitmap.asImageBitmap(),
-                    contentDescription = stringResource(R.string.pairing_qr_a11y),
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Fit,
+            if (notReady) {
+                Text(
+                    text = stringResource(R.string.error_not_started),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
                 )
             }
+        } else {
+            QrCard(bitmap, stringResource(R.string.pairing_qr_a11y))
         }
 
         payload?.let { text ->
@@ -278,3 +270,21 @@ private fun ScanTab(onPairWithPayload: (String) -> Unit, scannerEnabled: Boolean
     }
 }
 
+@Composable
+internal fun QrCard(bitmap: Bitmap, contentDescription: String) {
+    // Always black-on-white so any scanner can read it, whatever the theme.
+    Box(
+        modifier = Modifier
+            .fillMaxWidth(0.8f)
+            .aspectRatio(1f)
+            .background(Color.White, RoundedCornerShape(16.dp))
+            .padding(12.dp),
+    ) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = contentDescription,
+            modifier = Modifier.fillMaxSize(),
+            contentScale = ContentScale.Fit,
+        )
+    }
+}
