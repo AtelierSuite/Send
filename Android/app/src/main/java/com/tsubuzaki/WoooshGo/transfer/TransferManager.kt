@@ -170,11 +170,17 @@ class TransferManager(
         peerId
     }
 
-    fun sendToPeer(peer: Peer, uris: List<Uri>, onlyTo: String? = null) {
+    fun sendToPeer(
+        peer: Peer,
+        uris: List<Uri>,
+        onlyTo: String? = null,
+        onNotSent: () -> Unit = {},
+    ) {
         if (peer.address == null && peer.peerId == null) {
             scope.launch {
                 _errors.emit(context.getString(R.string.error_still_resolving, peer.displayName))
             }
+            onNotSent()
             return
         }
         val pendingKey = newPendingKey()
@@ -202,6 +208,7 @@ class TransferManager(
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "send to ${peer.displayName} (${peer.address}) failed", t)
+                onNotSent()
                 _errors.emit(sendErrorMessage(t))
             } finally {
                 endPending(pendingKey)

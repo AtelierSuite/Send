@@ -124,13 +124,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun sendStaged(peer: Peer) {
         val staged = app.outbox.staged.value ?: return
         app.outbox.clear()
-        app.transferManager.sendToPeer(peer, staged.uris)
+        app.transferManager.sendToPeer(peer, staged.uris) { holdAgain(staged) }
     }
 
     fun sendDirectShare(peer: Peer, deviceId: String) {
         val staged = app.outbox.staged.value ?: return
         app.outbox.clear()
-        app.transferManager.sendToPeer(peer, staged.uris, onlyTo = deviceId)
+        app.transferManager.sendToPeer(peer, staged.uris, onlyTo = deviceId) { holdAgain(staged) }
+    }
+
+    /** Without the target, or an unreachable Direct Share device would be dialled in a loop. */
+    private fun holdAgain(share: OutboxRepository.StagedShare) {
+        if (app.outbox.staged.value == null) holdFiles(share.uris)
     }
 
     fun holdFiles(uris: List<Uri>) = app.outbox.arm(OutboxRepository.StagedShare(uris))
