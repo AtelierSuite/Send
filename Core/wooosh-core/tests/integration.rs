@@ -1808,6 +1808,101 @@ fn internet_ticket_direction_and_offer_consent_are_bound() {
     redeemer.core.respond_to_offer(ltid, vec![]).unwrap();
 }
 
+#[test]
+fn cancelling_while_hashing_stops_offer_and_keeps_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let pid = s.core.connect_peer(r.addr(), None).unwrap();
+
+    let big = tmp.path().join("big.bin");
+    std::fs::File::create(&big).unwrap().set_len(1024 * MIB).unwrap();
+    let small = tmp.path().join("small.txt");
+    std::fs::write(&small, b"hello").unwrap();
+
+    let cancelled_tid = s.core.send(pid.clone(), vec![big.to_string_lossy().into()]).unwrap();
+    s.core.cancel(cancelled_tid.clone(), None).unwrap();
+    wait_for(&s.rx, Duration::from_secs(5), "cancelled event", |e| match e {
+        CoreEvent::TransferError { transfer_id, resumable: false, .. }
+            if transfer_id == &cancelled_tid => Some(()),
+        _ => None,
+    });
+
+    let follow_tid = s.core.send(pid, vec![small.to_string_lossy().into()]).unwrap();
+    wait_for(&r.rx, Duration::from_secs(10), "follow-up offer", |e| match e {
+        CoreEvent::IncomingOffer { transfer_id, .. } if transfer_id == &cancelled_tid => {
+            panic!("cancelled offer arrived on receiver");
+        }
+        CoreEvent::IncomingOffer { transfer_id, .. } if transfer_id == &follow_tid => Some(()),
+        _ => None,
+    });
+    r.core.respond_to_offer(follow_tid.clone(), vec![1]).unwrap();
+    wait_for(&s.rx, Duration::from_secs(10), "follow-up done", |e| match e {
+        CoreEvent::TransferDone { transfer_id, ok_files: 1, failed_files: 0, .. }
+            if transfer_id == &follow_tid => Some(()),
+        CoreEvent::TransferError { transfer_id, error, .. } if transfer_id == &follow_tid => {
+            panic!("follow-up transfer failed: {error}");
+        }
+        _ => None,
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(750);
+    while let Ok(event) = r.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if let CoreEvent::IncomingOffer { transfer_id, .. } = event {
+            assert_ne!(transfer_id, cancelled_tid, "cancelled offer arrived late");
+        }
+    }
+}
+
+#[test]
+fn cancelling_failed_send_does_not_disrupt_next_transfer_to_unpaired_peer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    let s = Node::start(tmp.path(), "sender", Visibility::Everyone);
+    let pid = s.core.connect_peer(r.addr(), None).unwrap();
+
+    let big = tmp.path().join("big.bin");
+    std::fs::File::create(&big).unwrap().set_len(256 * MIB).unwrap();
+    let paths = vec![big.to_string_lossy().to_string()];
+
+    let start_transfer = |receiver: &Node| {
+        let tid = s.core.send(pid.clone(), paths.clone()).unwrap();
+        wait_for(&receiver.rx, Duration::from_secs(15), "offer", |e| match e {
+            CoreEvent::IncomingOffer { transfer_id, .. } if transfer_id == &tid => Some(()),
+            _ => None,
+        });
+        receiver.core.respond_to_offer(tid.clone(), vec![1]).unwrap();
+        wait_for(&s.rx, Duration::from_secs(15), "TransferStarted", |e| match e {
+            CoreEvent::TransferStarted { transfer_id, .. } if transfer_id == &tid => Some(()),
+            _ => None,
+        });
+        tid
+    };
+
+    let first_tid = start_transfer(&r);
+    r.core.stop();
+    drop(r);
+    wait_for(&s.rx, Duration::from_secs(30), "resumable failure", |e| match e {
+        CoreEvent::TransferError { transfer_id, resumable: true, .. }
+            if transfer_id == &first_tid => Some(()),
+        _ => None,
+    });
+
+    let r = Node::start(tmp.path(), "receiver", Visibility::Everyone);
+    assert_eq!(s.core.connect_peer(r.addr(), None).unwrap(), pid);
+    let second_tid = start_transfer(&r);
+
+    s.core.cancel(first_tid, None).unwrap();
+    wait_for(&s.rx, Duration::from_secs(30), "second transfer done", |e| match e {
+        CoreEvent::TransferDone { transfer_id, ok_files: 1, failed_files: 0, .. }
+            if transfer_id == &second_tid => Some(()),
+        CoreEvent::TransferError { transfer_id, error, .. } if transfer_id == &second_tid => {
+            panic!("second transfer failed after cancelling old failed send: {error}");
+        }
+        _ => None,
+    });
+}
+
 /// The real Worker, end to end. Start it with `npm run dev` (`cf dev --mode dev`) in `Worker/`, then:
 ///   WOOOSH_TEST_RENDEZVOUS=http://127.0.0.1:8787 cargo test --release --test integration \
 ///     -- --ignored --test-threads=1 internet_ticket_via_local_worker
