@@ -10,6 +10,9 @@ enum ScreenshotStage: String {
     case transfer
     case pair
     case settings
+    case trusted
+    case outgoing
+    case received
 
     static let current = UserDefaults.standard.string(forKey: "ScreenshotStage").flatMap(Self.init)
 
@@ -60,6 +63,50 @@ enum ScreenshotStage: String {
                              size: 186_400_000, mime: "video/mp4"),
                 ]
             ))
+        case .trusted:
+            #if os(iOS)
+            let peer = PeerRef(id: "SCREENSHOT-0", displayName: peers[0].name, deviceType: .tablet, fingerprint: "")
+            model.activeSAS = SASRequest(peer: peer, sixDigits: "317028", startedAt: .now)
+            #else
+            break
+            #endif
+        case .outgoing, .received:
+            let sending = self == .outgoing
+            let recipient = sending ? 5 : 1
+            let entries: [(String, Int64)]
+            if sending {
+                entries = [
+                    (Self.t("Flight plan.pdf", "飛行計画.pdf"), 340_000),
+                    (Self.t("Wing assembly.png", "主翼の組み立て図.png"), 8_210_000),
+                    (Self.t("Hangar test.mov", "格納庫でのテスト.mov"), 510_000_000),
+                    (Self.t("Drone club notes.txt", "ドローン部のメモ.txt"), 17_200)
+                ]
+            } else {
+                entries = [
+                    (Self.t("Festival program.pdf", "文化祭のしおり.pdf"), 1_120_000),
+                    (Self.t("Club map.png", "部活マップ.png"), 3_610_000),
+                    (Self.t("Tea room.jpg", "喫茶室.jpg"), 2_302_000),
+                    (Self.t("Parade.mp4", "パレード.mp4"), 426_700_000)
+                ]
+            }
+            let detail = TransferSummary(fileCount: entries.count, totalBytes: entries.reduce(0) { $0 + $1.1 }, duration: 12)
+            let transfer = Transfer(
+                id: TransferID(raw: "screenshot-" + rawValue),
+                peer: PeerRef(id: "SCREENSHOT-\(recipient)", displayName: peers[recipient].name, deviceType: .laptop, fingerprint: ""),
+                direction: sending ? .outgoing : .incoming,
+                files: entries.enumerated().map { index, entry in
+                    var file = Transfer.File(id: UInt32(index + 1), name: entry.0, size: entry.1, mime: "")
+                    if !sending {
+                        file.bytes = file.size
+                        file.status = .completed
+                    }
+                    return file
+                },
+                state: sending ? .connecting : .done(detail),
+                peerWasPaired: !sending
+            )
+            model.transfers.stage(transfer)
+            if !sending { model.transfers.pendingOffer = transfer }
         case .transfer:
             let files: [(String, Int64, Int64)] = [
                 (Self.t("Avant-garde-kun Schematics.pdf", "アバンギャルド君設計図.pdf"), 28_600_000, 28_600_000),

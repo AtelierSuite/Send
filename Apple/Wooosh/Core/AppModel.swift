@@ -195,14 +195,16 @@ final class AppModel {
 
     func start() async {
         guard discovery == nil else { return }
-        deleteLeftoverCopies()
-        await startCore()
         #if DEBUG
         if let stage = ScreenshotStage.current {
+            deviceIDString = "STUDIO-04"
+            fingerprintPhrase = "atlas violet tea mint lamp studio"
             stage.apply(to: self)
             return
         }
         #endif
+        deleteLeftoverCopies()
+        await startCore()
         let discovery = Discovery(registry: registry)
         self.discovery = discovery
         discovery.startBrowsing()
@@ -376,7 +378,12 @@ final class AppModel {
     // MARK: - Pairing intents
 
     func beginPairingQR() -> String {
-        core.beginPairingQR()
+        #if DEBUG
+        if ScreenshotStage.current != nil {
+            return "sample:millennium/engineering-club/science-fair/desk-04"
+        }
+        #endif
+        return core.beginPairingQR()
     }
 
     func pairWithQR(payload: String) {

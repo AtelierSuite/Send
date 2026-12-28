@@ -66,6 +66,15 @@ struct DeviceListView: View {
                 PairDeviceView()
                     .modifier(IncomingPrompts(incomingOffer: $incomingOffer, isTop: true))
             }
+            #if DEBUG && ATELIER_SCREENSHOTS && os(iOS)
+            .sheet(item: .constant(model.transfers.transfers.first { $0.direction == .outgoing })) { transfer in
+                NavigationStack {
+                    TransferProgressView(transfer: transfer)
+                        .navigationTitle(L.t("transfer_nav_sending"))
+                        .navigationBarTitleDisplayMode(.inline)
+                }
+            }
+            #endif
             .sheet(item: $selectedPeer) { peer in
                 SendTransferSheet(peer: peer)
                     .modifier(IncomingPrompts(incomingOffer: $incomingOffer, isTop: true))
