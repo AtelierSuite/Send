@@ -251,7 +251,7 @@ def main():
     root = Path(os.environ.get("SCREENSHOT_ROOT", base))
     ids = [row.split("\t")[1] for row in output([base / "compose.swift", "--list", "Mac"]).splitlines()]
     only = set(filter(None, os.getenv("ONLY", "").split(",")))
-    if not 3 <= len(ids) <= 10 or set(ids) != set(SCENES) or not only.issubset(SCENES):
+    if len(ids) != 8 or set(ids) != set(SCENES) or not only.issubset(SCENES):
         raise ValueError("Mac staging does not match compose.swift")
     with MacSession(APP, args.build) as session:
         for lang in args.languages or ["en", "ja"]:
@@ -277,8 +277,16 @@ def transfer(stage):
                             None, "main")
 
 
-SCENES = {"01-devices": transfer("devices"), "02-pair": transfer("pair"), "03-transfer": transfer("transfer")}
-
+SCENES = {
+    "01-devices": transfer("devices"),
+    "02-pair": transfer("pair"),
+    "03-transfer": transfer("transfer"),
+    "04-offer": transfer("offer"),
+    "05-trusted": transfer("trusted"),
+    "06-outgoing": transfer("outgoing"),
+    "07-received": transfer("received"),
+    "08-settings": transfer("settings"),
+}
 
 
 if __name__ == "__main__":

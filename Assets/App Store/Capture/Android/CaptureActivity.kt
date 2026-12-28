@@ -8,6 +8,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Button
 import androidx.compose.material3.Surface
@@ -20,14 +21,21 @@ import com.tsubuzaki.WoooshGo.core.CoreEvent
 import com.tsubuzaki.WoooshGo.core.FileMeta
 import com.tsubuzaki.WoooshGo.core.PeerRef
 import com.tsubuzaki.WoooshGo.core.TransferDirection
+import com.tsubuzaki.WoooshGo.pairing.PairingManager
 import com.tsubuzaki.WoooshGo.peers.DeviceType
 import com.tsubuzaki.WoooshGo.peers.Peer
+import com.tsubuzaki.WoooshGo.settings.InternetMode
+import com.tsubuzaki.WoooshGo.settings.Settings
 import com.tsubuzaki.WoooshGo.settings.Visibility
 import com.tsubuzaki.WoooshGo.transfer.FileState
+import com.tsubuzaki.WoooshGo.transfer.OutgoingOffer
+import com.tsubuzaki.WoooshGo.transfer.TransferStatus
 import com.tsubuzaki.WoooshGo.transfer.TransferUi
 import com.tsubuzaki.WoooshGo.ui.IncomingOfferSheet
 import com.tsubuzaki.WoooshGo.ui.MainScreen
 import com.tsubuzaki.WoooshGo.ui.PairingScreen
+import com.tsubuzaki.WoooshGo.ui.SasSheet
+import com.tsubuzaki.WoooshGo.ui.SettingsScreen
 import com.tsubuzaki.WoooshGo.ui.theme.WoooshTheme
 import java.util.Locale
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -56,13 +64,19 @@ class CaptureActivity : ComponentActivity() {
                             verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            for (language in listOf("en", "ja")) {
-                                for (feature in listOf("01-nearby", "02-review", "03-transfer", "04-code")) {
-                                    val choice = language + "-" + feature
-                                    Button(onClick = {
-                                        shot = choice
-                                        recreate()
-                                    }) { Text(choice) }
+                            val scenes = listOf(
+                                "01-nearby", "02-review", "03-transfer", "04-code",
+                                "05-trusted", "06-outgoing", "07-received", "08-settings",
+                            )
+                            for (feature in scenes) {
+                                Row {
+                                    for (language in listOf("en", "ja")) {
+                                        val choice = language + "-" + feature
+                                        Button(onClick = {
+                                            shot = choice
+                                            recreate()
+                                        }) { Text(choice) }
+                                    }
                                 }
                             }
                         }
@@ -85,6 +99,22 @@ private fun SampleScreen(feature: String, japanese: Boolean) {
             onPairWithPayload = {},
             scannerEnabled = false,
             statusMessages = status,
+            onBack = {},
+        )
+        return
+    }
+    if (feature == "08-settings") {
+        SettingsScreen(
+            settings = Settings(text("Sensei’s Pixel", "先生のPixel"), Visibility.EVERYONE, InternetMode.OFF, ""),
+            deviceIdFormatted = "STUDIO-04",
+            fingerprintPhrase = "atlas violet tea mint lamp studio",
+            pairedDevices = emptyList(),
+            onRevokeDevice = {},
+            onDisplayNameChange = {},
+            onVisibilityChange = {},
+            onInternetModeChange = {},
+            onInternetServerUrlChange = {},
+            internetError = null,
             onBack = {},
         )
         return
@@ -115,13 +145,26 @@ private fun SampleScreen(feature: String, japanese: Boolean) {
         rate = 12_000_000,
         etaSeconds = 22,
     )
+    val received = TransferUi(
+        id = "festival-post",
+        peerName = peers[3].displayName,
+        direction = TransferDirection.RECEIVE,
+        files = files.map { FileState(it, bytes = it.size, routed = true) },
+        status = TransferStatus.DONE,
+        durationMs = 14_000,
+    )
+    val waiting = OutgoingOffer("festival-print", peers[2].displayName, false, files.size)
     MainScreen(
         peers = peers,
         pairedDeviceIds = setOf("club-0", "club-1", "club-3"),
         visibility = Visibility.EVERYONE,
-        transfers = if (feature == "03-transfer") listOf(transfer) else emptyList(),
-        outgoingOffers = emptyList(),
-        ownFingerprint = null,
+        transfers = when (feature) {
+            "03-transfer" -> listOf(transfer)
+            "07-received" -> listOf(received)
+            else -> emptyList()
+        },
+        outgoingOffers = if (feature == "06-outgoing") listOf(waiting) else emptyList(),
+        ownFingerprint = "atlas violet tea mint lamp studio",
         stagedShare = null,
         statusMessages = status,
         onSendFiles = { _, _ -> },
@@ -138,6 +181,10 @@ private fun SampleScreen(feature: String, japanese: Boolean) {
         onOpenPairing = {},
         onPairPeer = {},
     )
+    if (feature == "05-trusted") {
+        val tablet = PeerRef("club-2", peers[2].displayName, "", false, deviceType = DeviceType.ANDROID_TABLET)
+        SasSheet(PairingManager.SasRequest(tablet, "317028")) {}
+    }
     if (feature == "02-review") {
         val sender = PeerRef("club-0", peers[0].displayName, "", true, deviceType = DeviceType.IPHONE)
         IncomingOfferSheet(CoreEvent.IncomingOffer("festival", sender, files), true, {}, {})

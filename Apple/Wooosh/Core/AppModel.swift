@@ -197,6 +197,8 @@ final class AppModel {
         guard discovery == nil else { return }
         #if DEBUG
         if let stage = ScreenshotStage.current {
+            deviceIDString = "STUDIO-04"
+            fingerprintPhrase = "atlas violet tea mint lamp studio"
             stage.apply(to: self)
             return
         }

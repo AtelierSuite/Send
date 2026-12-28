@@ -81,7 +81,11 @@ struct SASSheet: View {
 
     private var countdown: some View {
         TimelineView(.periodic(from: request.startedAt, by: 1)) { context in
+            #if DEBUG && ATELIER_SCREENSHOTS
+            let remaining = 42
+            #else
             let remaining = max(0, Int(Self.timeout - context.date.timeIntervalSince(request.startedAt)))
+            #endif
             Text(L.f("sas_expires_in", remaining))
                 .font(.caption)
                 .foregroundStyle(remaining <= 10 ? .red : .secondary)

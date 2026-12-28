@@ -20,11 +20,6 @@ sdk=${ANDROID_HOME:-"$HOME/Library/Android/sdk"}
 adb="$sdk/platform-tools/adb"
 id=com.tsubuzaki.AtelierScreenshots.Send
 mkdir -p "$ANDROID_DERIVED_DATA"
-font=$(mktemp "$ANDROID_DERIVED_DATA/Roboto.XXXXXX")
-"$adb" -s "$ANDROID_SERIAL" pull /system/fonts/RobotoFlex-Regular.ttf "$font"
-[[ -s "$font" ]] || exit 2
-mv "$font" "$ANDROID_DERIVED_DATA/RobotoFlex-Regular.ttf"
-[[ ${1:-} != --font ]] || exit 0
 languages=("$@")
 (( $# )) || languages=(en ja)
 for lang in $languages;do

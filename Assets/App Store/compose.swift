@@ -7,41 +7,56 @@ let scriptDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let root = ProcessInfo.processInfo.environment["SCREENSHOT_ROOT"].map { URL(fileURLWithPath: $0) } ?? scriptDir
 let languages = ["en", "ja"]
 let accent = color(0x4DA1EB)
-let typeface = Typeface.rounded
-let frames = ""
 let screenshots: [Device: [Screenshot]] = [
     .iPhone: [
         Screenshot("01-devices", "Send to Devices Nearby", "近くのデバイスにすぐ送れる"),
         Screenshot("02-offer", "Choose What to Accept", "受け取るファイルを確認"),
         Screenshot("03-transfer", "Track Each Transfer", "転送の進み具合を確認"),
         Screenshot("04-pair", "Pair With a QR Code", "QRコードでペアリング"),
+        Screenshot("05-trusted", "Verify pairing codes", "ペアリングコードを確認"),
+        Screenshot("06-outgoing", "Verify the sender", "送信元を確認"),
+        Screenshot("07-received", "Completed transfers", "転送完了"),
+        Screenshot("08-settings", "Transfer preferences", "転送の設定"),
     ],
     .iPad: [
         Screenshot("01-devices", "Send to Devices Nearby", "近くのデバイスにすぐ送れる"),
         Screenshot("02-offer", "Choose What to Accept", "受け取るファイルを確認"),
         Screenshot("03-transfer", "Track Each Transfer", "転送の進み具合を確認"),
         Screenshot("04-pair", "Pair With a QR Code", "QRコードでペアリング"),
+        Screenshot("05-trusted", "Verify pairing codes", "ペアリングコードを確認"),
+        Screenshot("06-outgoing", "Verify the sender", "送信元を確認"),
+        Screenshot("07-received", "Completed transfers", "転送完了"),
+        Screenshot("08-settings", "Transfer preferences", "転送の設定"),
+    ],
+    .mac: [
+        Screenshot("01-devices", "Send to Devices Nearby", "近くのデバイスにすぐ送れる"),
+        Screenshot("02-pair", "Compare pairing codes", "コードで相手を確認"),
+        Screenshot("03-transfer", "Track Each Transfer", "転送の進み具合を確認"),
+        Screenshot("04-offer", "Incoming files", "受信するファイル"),
+        Screenshot("05-trusted", "Pair with a QR code", "QRコードでペアリング"),
+        Screenshot("06-outgoing", "Verify the sender", "送信元を確認"),
+        Screenshot("07-received", "Completed transfers", "転送完了"),
+        Screenshot("08-settings", "Transfer preferences", "転送の設定"),
     ],
     .android: [
         Screenshot("01-nearby", "Find nearby devices", "近くのデバイスを探す"),
         Screenshot("02-review", "Choose what to accept", "受け取るファイルを確認"),
         Screenshot("03-transfer", "Track each transfer", "転送の進み具合を確認"),
         Screenshot("04-code", "Pair with a QR code", "QRコードでペアリング"),
-    ],
-    .mac: [
-        Screenshot("01-devices", "Send to Devices Nearby", "近くのデバイスにすぐ送れる"),
-        Screenshot("02-pair", "Compare pairing codes", "コードで相手を確認"),
-        Screenshot("03-transfer", "Track Each Transfer", "転送の進み具合を確認"),
+        Screenshot("05-trusted", "Verify pairing codes", "ペアリングコードを確認"),
+        Screenshot("06-outgoing", "Verify the recipient", "送信先を確認"),
+        Screenshot("07-received", "Completed transfers", "転送完了"),
+        Screenshot("08-settings", "Transfer preferences", "転送の設定"),
     ],
 ]
 
 struct Screenshot {
     let name: String
-    let headline: [String: String]
+    let label: [String: String]
 
     init(_ name: String, _ english: String, _ japanese: String) {
         self.name = name
-        headline = ["en": english, "ja": japanese]
+        label = ["en": english, "ja": japanese]
     }
 }
 
@@ -55,15 +70,11 @@ enum Device: String, CaseIterable {
         case .iPhone63: CGSize(width: 1206, height: 2622)
         case .iPad: CGSize(width: 2064, height: 2752)
         case .mac: CGSize(width: 2880, height: 1800)
-        case .android: CGSize(width: 1440, height: 2560)
+        case .android: CGSize(width: 1080, height: 2424)
         case .watch: .zero
         }
     }
 
-    var scale: CGFloat { canvas.width / 1242 }
-    var band: CGFloat { self == .mac ? 270 : self == .iPad ? 336 : 286 * scale }
-    var fontSize: CGFloat { self == .mac ? 124 : 102 * scale }
-    var textWidth: CGFloat { canvas.width * 0.89 }
     var shots: [Screenshot] { screenshots[source] ?? [] }
 
     func rawDir(_ language: String) -> URL {
@@ -80,8 +91,6 @@ enum Device: String, CaseIterable {
         return root.appendingPathComponent("\(rawValue)/\(language)")
     }
 }
-
-enum Typeface { case system, rounded, serif, compact, pro, archivo }
 
 func require(_ condition: Bool, _ message: String) {
     if !condition {
@@ -100,132 +109,8 @@ func shade(_ color: NSColor, by factor: CGFloat) -> NSColor {
             blue: color.blueComponent * factor, alpha: 1)
 }
 
-func luminance(_ color: NSColor) -> CGFloat {
-    func linear(_ value: CGFloat) -> CGFloat {
-        value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
-    }
-    return 0.2126 * linear(color.redComponent) + 0.7152 * linear(color.greenComponent) + 0.0722 * linear(color.blueComponent)
-}
-
-let gradientTop: NSColor = {
-    var factor: CGFloat = 1
-    while luminance(shade(accent, by: factor)) > 0.20 { factor -= 0.005 }
-    return shade(accent, by: factor)
-}()
-let gradientBottom = shade(gradientTop, by: 0.69)
-
-func latinFont(_ size: CGFloat) -> NSFont {
-    let system = NSFont.systemFont(ofSize: size, weight: .bold)
-    switch typeface {
-    case .system: return system
-    case .compact: return NSFont(name: "SFCompactRounded-Bold", size: size) ?? system
-    case .archivo:
-        guard let font = NSFont(name: "Archivo-Bold", size: size) ?? NSFont(name: "ArchivoRoman-Bold", size: size) else {
-            require(false, "Missing Archivo bold face")
-            return system
-        }
-        return font
-    case .serif, .rounded, .pro:
-        let descriptor = system.fontDescriptor.withDesign(typeface == .serif ? .serif : .rounded)
-        return descriptor.flatMap { NSFont(descriptor: $0, size: size) } ?? system
-    }
-}
-
-func androidFont(_ size: CGFloat) -> NSFont {
-    if let font = NSFont(name: "RobotoFlex-Regular_Bold", size: size) { return font }
-    let folder = ProcessInfo.processInfo.environment["ANDROID_DERIVED_DATA"] ?? "/tmp/SendAndroidScreenshots"
-    let file = URL(fileURLWithPath: folder).appendingPathComponent("RobotoFlex-Regular.ttf")
-    CTFontManagerRegisterFontsForURL(file as CFURL, .process, nil)
-    guard let font = NSFont(name: "RobotoFlex-Regular_Bold", size: size) else {
-        require(false, "Run capture-android.sh --font on the Android emulator to cache Roboto Flex")
-        return .boldSystemFont(ofSize: size)
-    }
-    return font
-}
-
-func styled(_ text: String, size: CGFloat, android: Bool) -> NSAttributedString {
-    let japaneseName = switch typeface {
-    case .rounded: "TsukuARdGothic-Bold"
-    case .serif: "HiraMinProN-W6"
-    default: "HiraginoSans-W7"
-    }
-    let base = NSFont(name: android ? "HiraginoSans-W7" : japaneseName, size: size) ?? NSFont(name: "HiraginoSans-W7", size: size)!
-    let descriptor = base.fontDescriptor.addingAttributes([.featureSettings: [[
-        NSFontDescriptor.FeatureKey.typeIdentifier: kTextSpacingType,
-        .selectorIdentifier: kAltProportionalTextSelector
-    ]]])
-    let japanese = NSFont(descriptor: descriptor, size: size) ?? base
-    let result = NSMutableAttributedString(string: text, attributes: [.font: android ? androidFont(size) : latinFont(size), .foregroundColor: NSColor.white])
-    for (offset, unit) in text.utf16.enumerated() {
-        switch unit {
-        case 0x3000...0x30FF, 0x3400...0x9FFF, 0xFF00...0xFFEF:
-            result.addAttribute(.font, value: japanese, range: NSRange(location: offset, length: 1))
-        default: break
-        }
-    }
-    return result
-}
-
-struct Line {
-    let line: CTLine
-    let ink: CGRect
-
-    init(_ text: String, size: CGFloat, android: Bool) {
-        line = CTLineCreateWithAttributedString(styled(text, size: size, android: android))
-        ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-    }
-}
-
-struct TextSet {
-    let lines: [Line]
-    let size: CGFloat
-    let baseline: CGFloat
-
-    init(_ device: Device, _ language: String) {
-        let titles = device.shots.map { $0.headline[language]! }
-        var fontSize = device.fontSize
-        var fitted = titles.map { Line($0, size: fontSize, android: device == .android) }
-        while fontSize > 10 && fitted.contains(where: { $0.ink.width > device.textWidth }) {
-            fontSize -= 1
-            fitted = titles.map { Line($0, size: fontSize, android: device == .android) }
-        }
-        size = fontSize
-        lines = fitted
-        let centers = lines.map { $0.ink.midY }
-        let middle = device.canvas.height - device.band / 2
-        baseline = (middle - (centers.min()! + centers.max()!) / 2).rounded()
-        for line in lines {
-            let ink = line.ink.offsetBy(dx: device.canvas.width / 2 - line.ink.midX, dy: baseline)
-            require(ink.width > 0 && ink.height > 0 && ink.width <= device.textWidth, "Invalid headline width")
-            require(ink.minY > device.canvas.height - device.band && ink.maxY < device.canvas.height, "Headline clipped")
-            require(abs(ink.midY - middle) <= device.band * 0.035, "Headline not optically centered")
-        }
-    }
-
-    func draw(_ index: Int, device: Device, in context: CGContext) {
-        let line = lines[index]
-        var x = (device.canvas.width / 2 - line.ink.midX).rounded()
-        // Proportional Japanese glyphs can extend past Core Text’s reported bounds.
-        let mask = bitmap(CGSize(width: device.canvas.width, height: device.band.rounded()), alpha: true)
-        mask.textMatrix = .identity
-        mask.textPosition = CGPoint(x: x, y: baseline - device.canvas.height + CGFloat(mask.height))
-        CTLineDraw(line.line, mask)
-        let pixels = mask.data!.assumingMemoryBound(to: UInt8.self)
-        var left = mask.width, right = -1
-        for y in 0..<mask.height {
-            let row = pixels.advanced(by: y * mask.bytesPerRow)
-            for column in 0..<mask.width where row[column * 4 + 3] >= 32 {
-                left = min(left, column)
-                right = max(right, column)
-            }
-        }
-        require(left > 0 && right >= left && right < mask.width - 1, "Missing or clipped headline")
-        x += CGFloat((mask.width - left - right - 1) / 2)
-        context.textMatrix = .identity
-        context.textPosition = CGPoint(x: x, y: baseline)
-        CTLineDraw(line.line, context)
-    }
-}
+let gradientTop = accent
+let gradientBottom = shade(accent, by: 0.69)
 
 func load(_ url: URL) -> CGImage {
     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -259,77 +144,11 @@ func turnedClockwise(_ image: CGImage) -> CGImage {
     return context.makeImage()!
 }
 
-let hardware = load(scriptDir.appendingPathComponent(frames + "Hardware@2x.png"))
-let display = load(scriptDir.appendingPathComponent(frames + "Display@2x.png"))
-
 func withShadow(_ context: CGContext, scale: CGFloat, _ draw: () -> Void) {
     context.saveGState()
     context.setShadow(offset: CGSize(width: 0, height: -14 * scale), blur: 32 * scale,
                       color: CGColor(gray: 0, alpha: 0.31))
     draw()
-    context.restoreGState()
-}
-
-func drawPhone(_ device: Device, raw: CGImage, context: CGContext) {
-    let upright = raw.width > raw.height ? turnedClockwise(raw) : raw
-    let scale = min((device.canvas.height - device.band - 92 * device.scale) / CGFloat(hardware.height),
-                    device.canvas.width * 0.89 / CGFloat(hardware.width))
-    let size = CGSize(width: CGFloat(hardware.width) * scale, height: CGFloat(hardware.height) * scale)
-    let rect = CGRect(x: (device.canvas.width - size.width) / 2, y: device.canvas.height - device.band - size.height,
-                      width: size.width, height: size.height)
-    withShadow(context, scale: device.scale) { context.draw(hardware, in: rect) }
-    let screen = rect.insetBy(dx: CGFloat(hardware.width - display.width) * scale / 2,
-                              dy: CGFloat(hardware.height - display.height) * scale / 2)
-    context.saveGState()
-    context.clip(to: screen, mask: display)
-    drawFilled(upright, in: screen, context: context)
-    context.restoreGState()
-}
-
-func drawAndroid(_ device: Device, raw: CGImage, context: CGContext) {
-    let bezel: CGFloat = 18
-    let height = device.canvas.height - device.band - 90
-    let width = (height - bezel * 2) * CGFloat(raw.width) / CGFloat(raw.height) + bezel * 2
-    let body = CGRect(x: (device.canvas.width - width) / 2, y: 90, width: width, height: height)
-    require(body.minX > 85 && body.maxY == device.canvas.height - device.band, "Clipped Android phone")
-    withShadow(context, scale: 1.2) {
-        context.addPath(CGPath(roundedRect: body, cornerWidth: 96, cornerHeight: 96, transform: nil))
-        context.setFillColor(CGColor(gray: 0.09, alpha: 1))
-        context.fillPath()
-    }
-    let screen = body.insetBy(dx: bezel, dy: bezel)
-    context.saveGState()
-    context.addPath(CGPath(roundedRect: screen, cornerWidth: 78, cornerHeight: 78, transform: nil))
-    context.clip()
-    context.draw(raw, in: screen)
-    context.restoreGState()
-}
-
-func drawPad(_ device: Device, raw: CGImage, context: CGContext) {
-    let aspect = CGFloat(raw.height) / CGFloat(raw.width)
-    let available = device.canvas.height - device.band - 90
-    let width = min(device.canvas.width * 0.902, available / (0.94 * aspect + 0.06))
-    let bezel = width * 0.030
-    let height = (width - 2 * bezel) * CGFloat(raw.height) / CGFloat(raw.width) + 2 * bezel
-    let rect = CGRect(x: (device.canvas.width - width) / 2, y: device.canvas.height - device.band - height,
-                      width: width, height: height)
-    require(rect.minY >= 89, "Clipped iPad")
-    let radius = width * 0.05
-    let frame = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-    withShadow(context, scale: 1.35) {
-        context.addPath(frame)
-        context.setFillColor(color(0x1C1C1E).cgColor)
-        context.fillPath()
-    }
-    context.addPath(frame)
-    context.setStrokeColor(color(0x69696C).cgColor)
-    context.setLineWidth(4)
-    context.strokePath()
-    let screen = rect.insetBy(dx: bezel, dy: bezel)
-    context.saveGState()
-    context.addPath(CGPath(roundedRect: screen, cornerWidth: radius - bezel, cornerHeight: radius - bezel, transform: nil))
-    context.clip()
-    drawFilled(raw, in: screen, context: context)
     context.restoreGState()
 }
 
@@ -349,12 +168,13 @@ func drawMac(_ device: Device, raw: CGImage, url: URL, context: CGContext) throw
         windows.append((sheet, panel))
     }
     let bounds = windows.reduce(main) { $0.union($1.1) }
-    let scale = min((device.canvas.height - device.band - 114) / bounds.height, (device.canvas.width - 228) / bounds.width)
+    let scale = min((device.canvas.height - 228) / bounds.height, (device.canvas.width - 228) / bounds.width)
     let left = (device.canvas.width - bounds.width * scale) / 2
+    let top = (device.canvas.height + bounds.height * scale) / 2
     for (index, window) in windows.enumerated() {
         let source = window.1
         let rect = CGRect(x: left + (source.minX - bounds.minX) * scale,
-                          y: device.canvas.height - device.band - (source.maxY - bounds.minY) * scale,
+                          y: top - (source.maxY - bounds.minY) * scale,
                           width: source.width * scale, height: source.height * scale)
         require(CGRect(origin: .zero, size: device.canvas).insetBy(dx: 60, dy: 60).contains(rect), "Clipped window")
         if index != 0 {
@@ -378,19 +198,22 @@ func drawMac(_ device: Device, raw: CGImage, url: URL, context: CGContext) throw
     }
 }
 
-func render(_ device: Device, _ raw: CGImage, _ url: URL, text: TextSet, index: Int) throws -> CGImage {
+func render(_ device: Device, _ raw: CGImage, _ url: URL) throws -> CGImage {
     let context = bitmap(device.canvas)
-    let gradient = CGGradient(colorsSpace: context.colorSpace!, colors: [gradientTop.cgColor, gradientBottom.cgColor] as CFArray,
-                              locations: [0, 1])!
-    context.drawLinearGradient(gradient, start: CGPoint(x: 0, y: device.canvas.height), end: .zero, options: [])
-    switch device {
-    case .iPhone, .iPhone63: drawPhone(device, raw: raw, context: context)
-    case .android: drawAndroid(device, raw: raw, context: context)
-    case .iPad: drawPad(device, raw: raw, context: context)
-    case .mac: try drawMac(device, raw: raw, url: url, context: context)
-    case .watch: break
+    if device == .mac {
+        let gradient = CGGradient(colorsSpace: context.colorSpace!, colors: [gradientTop.cgColor, gradientBottom.cgColor] as CFArray,
+                                  locations: [0, 1])!
+        context.drawLinearGradient(gradient, start: CGPoint(x: 0, y: device.canvas.height), end: .zero, options: [])
+        try drawMac(device, raw: raw, url: url, context: context)
+    } else {
+        let upright = raw.width > raw.height ? turnedClockwise(raw) : raw
+        let bounds = CGRect(origin: .zero, size: device.canvas)
+        let aspect = CGFloat(upright.width) / CGFloat(upright.height)
+        require(abs(aspect * bounds.height / bounds.width - 1) < 0.01, "Unexpected display shape for \(url.path)")
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(bounds)
+        drawFilled(upright, in: bounds, context: context)
     }
-    text.draw(index, device: device, in: context)
     return context.makeImage()!
 }
 
@@ -416,7 +239,7 @@ func inspect(_ image: CGImage, device: Device, name: String, output: Bool) {
         let ratio = Double(width) / Double(height)
         switch device {
         case .android:
-            require(width >= 1080 && (0.40...0.50).contains(ratio), "Invalid Android capture")
+            require(width == 1080 && height == 2424, "Invalid Android capture")
         case .iPhone, .iPhone63:
             require(min(width, height) >= 1125 && abs(min(ratio, 1 / ratio) - 0.46) < 0.012, "Expected a full resolution Pro capture: \(name)")
         case .iPad:
@@ -434,17 +257,21 @@ func inspect(_ image: CGImage, device: Device, name: String, output: Bool) {
 
 func validate(_ device: Device) {
     let shots = device.shots
-    require((3...10).contains(shots.count), "Need 3–10 shots per \(device.rawValue) set")
-    require(Set(shots.map(\.name)).count == shots.count, "Duplicate shot ID")
+    let count = device == .watch ? 3 : 8
+    require(shots.count == count, "Need \(count) shots per \(device.rawValue) set")
+    for (position, shot) in shots.enumerated() {
+        let prefix = String(format: "%02d-", position + 1)
+        require(shot.name.hasPrefix(prefix) && shot.name.range(of: #"^[0-9]{2}-[a-z0-9]+(-[a-z0-9]+)*$"#,
+                options: .regularExpression) != nil, "Invalid or out-of-order ID \(shot.name)")
+    }
     for language in languages {
-        let titles = shots.compactMap { $0.headline[language] }
-        require(titles.count == shots.count && Set(titles).count == shots.count, "Missing or duplicate \(language) headline")
-        for (shot, title) in zip(shots, titles) {
-            require(shot.name.range(of: #"^[0-9]{2}-[a-z0-9]+(-[a-z0-9]+)*$"#, options: .regularExpression) != nil, "Invalid ID \(shot.name)")
-            require(!title.isEmpty && title.rangeOfCharacter(from: .newlines) == nil && title == title.trimmingCharacters(in: .whitespaces), "Invalid headline \(title)")
-            let hasJapanese = title.range(of: #"[ぁ-ヿ一-龯]"#, options: .regularExpression) != nil
-            require(hasJapanese == (language == "ja"), "Wrong language in \(title)")
-            require(title.count <= (language == "ja" ? 14 : 26), "Headline too long: \(title)")
+        let labels = shots.compactMap { $0.label[language] }
+        require(Set(labels).count == count, "Missing or repeated \(language) scene label")
+        for label in labels {
+            require(!label.isEmpty && label.rangeOfCharacter(from: .newlines) == nil &&
+                    !label.contains("\t") && label == label.trimmingCharacters(in: .whitespaces), "Invalid scene label")
+            let japanese = label.range(of: #"[ぁ-ヿ一-龯]"#, options: .regularExpression) != nil
+            require(japanese == (language == "ja"), "Unexpected language in \(label)")
         }
     }
 }
@@ -481,28 +308,21 @@ func run() throws {
     let options = Set(args.filter { $0.hasPrefix("-") })
     require(options.isSubset(of: ["--list", "--verify", "--check"]) && options.count <= 1, "Use --list, --verify or --check")
     let requested = args.filter { !$0.hasPrefix("-") }
-    let defaults = Device.allCases.filter { screenshots[$0] != nil && ($0 != .android || options.contains("--list")) }
+    let defaults = Device.allCases.filter { screenshots[$0] != nil }
     let devices = requested.isEmpty ? defaults : requested.compactMap(Device.init)
     require(requested.isEmpty || devices.count == requested.count, "Unknown device")
     require(!devices.isEmpty, "No devices")
-    if typeface == .archivo {
-        let font = scriptDir.appendingPathComponent("Fonts/Archivo-Bold.ttf")
-        CTFontManagerRegisterFontsForURL(font as CFURL, .process, nil)
-    }
     let fileManager = FileManager.default
     for device in devices {
         validate(device)
         let expected = Set(device.shots.map { $0.name + ".png" })
         if options.contains("--list") {
-            for shot in device.shots { print([device.rawValue, shot.name, shot.headline["en"]!, shot.headline["ja"]!].joined(separator: "\t")) }
+            for shot in device.shots { print([device.rawValue, shot.name, shot.label["en"]!, shot.label["ja"]!].joined(separator: "\t")) }
             continue
         }
         var fingerprints = Set<SHA256.Digest>()
         for language in languages {
-            let text = device == .watch ? nil : TextSet(device, language)
-            if let text {
-                print("\(device.rawValue) \(language) · \(device.shots.count) shots · \(Int(text.size)) px · baseline \(Int(device.canvas.height - text.baseline))")
-            }
+            print("\(device.rawValue) \(language) · \(device.shots.count) shots")
             if options.contains("--check") { continue }
             let source = device.rawDir(language)
             let output = device.outDir(language)
@@ -513,7 +333,7 @@ func run() throws {
             defer {
                 if drafting && working.lastPathComponent.hasPrefix(".compose-") { try? fileManager.removeItem(at: working) }
             }
-            for (index, shot) in device.shots.enumerated() {
+            for shot in device.shots {
                 try autoreleasepool {
                     let filename = shot.name + ".png"
                     let url = (device == .watch ? output : source).appendingPathComponent(filename)
@@ -524,13 +344,13 @@ func run() throws {
                     let content = device == .mac && fileManager.fileExists(atPath: sheet)
                         ? load(URL(fileURLWithPath: sheet)) : raw
                     require(fingerprints.insert(fingerprint(content)).inserted, "Repeated capture: \(url.path)")
-                    if drafting, let text {
-                        try write(render(device, raw, url, text: text, index: index), to: target)
+                    if drafting {
+                        try write(render(device, raw, url), to: target)
                     }
                     let finished = load(target)
                     inspect(finished, device: device, name: target.path, output: true)
-                    if options.contains("--verify"), let text {
-                        let reference = try render(device, raw, url, text: text, index: index)
+                    if options.contains("--verify"), device != .watch {
+                        let reference = try render(device, raw, url)
                         require(fingerprint(finished) == fingerprint(reference), "Outdated composition: \(target.path)")
                     }
                 }

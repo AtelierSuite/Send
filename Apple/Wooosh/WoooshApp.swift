@@ -50,7 +50,27 @@ struct WoooshApp: App {
                 .environment(model)
                 .frame(minWidth: 500, minHeight: 560)
                 .allowsHitTesting(false)
-        } else if ScreenshotStage.current == .transfer {
+        } else if ScreenshotStage.current == .trusted {
+            PairDeviceView()
+                .environment(model)
+                .frame(minWidth: 500, minHeight: 620)
+        } else if ScreenshotStage.current == .settings {
+            SettingsView()
+                .environment(model)
+                .frame(minWidth: 540, minHeight: 670)
+                .task { await model.start() }
+        } else if ScreenshotStage.current == .outgoing {
+            Group {
+                if let transfer = model.transfers.transfers.first {
+                    TransferProgressView(transfer: transfer)
+                } else {
+                    ProgressView()
+                }
+            }
+            .environment(model)
+            .frame(minWidth: 500, minHeight: 600)
+            .task { await model.start() }
+        } else if ScreenshotStage.current != .devices {
             Group {
                 if let transfer = model.transfers.pendingOffer {
                     IncomingOfferSheet(offer: transfer)

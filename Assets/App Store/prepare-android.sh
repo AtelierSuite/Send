@@ -13,6 +13,10 @@ rsync -a --exclude=/app/build --exclude=/app/.cxx --exclude=.DS_Store app build.
 cd "$build"
 mkdir -p app/src/debug/java
 cp "$HERE/Capture/Android/CaptureActivity.kt" app/src/debug/java/
+components=app/src/main/java/com/tsubuzaki/WoooshGo/ui/TransferComponents.kt
+sed -i '' 's|secondsLeft / SAS_TIMEOUT_SECONDS|42 / SAS_TIMEOUT_SECONDS|;s/R.string.sas_expires_in, secondsLeft/R.string.sas_expires_in, 42/' "$components"
+grep -q '42 / SAS_TIMEOUT_SECONDS' "$components"
+grep -q 'sas_expires_in, 42' "$components"
 cp "$HERE/Capture/Android/AndroidManifest.xml" app/src/main/AndroidManifest.xml
 sed -i '' 's/applicationId = "com.tsubuzaki.WoooshGo"/applicationId = "com.tsubuzaki.AtelierScreenshots.Send"/' app/build.gradle.kts
 grep -q 'applicationId = "com.tsubuzaki.AtelierScreenshots.Send"' app/build.gradle.kts

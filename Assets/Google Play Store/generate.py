@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 import os
-import shutil
 import subprocess
-import sys
 
 from PIL import Image, ImageChops, ImageDraw
 
@@ -91,12 +89,6 @@ def feature_graphic():
 
 
 def main():
-    cache = os.environ.get("ANDROID_DERIVED_DATA", "/tmp/SendAndroidScreenshots")
-    if len(sys.argv) == 2:
-        os.makedirs(cache, exist_ok=True)
-        target = os.path.join(cache, "RobotoFlex-Regular.ttf")
-        if os.path.realpath(sys.argv[1]) != os.path.realpath(target):
-            shutil.copyfile(sys.argv[1], target)
     composer = os.path.join(HERE, "..", "App Store", "compose.swift")
     subprocess.run([composer, "Android"], check=True)
     icon()
